@@ -9,13 +9,25 @@ export function generateCourse(difficulty,existingNames=[]){
   const dm={Easy:{bM:0.6,tight:0.1,mx:16},Medium:{bM:0.8,tight:0.25,mx:19},Hard:{bM:1.0,tight:0.45,mx:21},Expert:{bM:1.2,tight:0.65,mx:23}}[difficulty]||{bM:1,tight:0.3,mx:21};
   const hO=Array.from({length:18},(_,i)=>i);for(let i=17;i>0;i--){const j=Math.floor(Math.random()*(i+1));[hO[i],hO[j]]=[hO[j],hO[i]];}
   const holes=tmpl.map((par,i)=>{const hcp=hO.indexOf(i)+1;let base=par===3?Math.round((3+Math.random()*5)*dm.bM):par===4?Math.round((10+Math.random()*5)*dm.bM):Math.round((15+Math.random()*4)*dm.bM);base=Math.max(2,Math.min(dm.mx,base));const isTight=par===3?true:hcp<=6?Math.random()<dm.tight+0.4:hcp<=12?Math.random()<dm.tight:Math.random()<dm.tight*0.3;const spread=isTight?0:hcp<=6?Math.floor(Math.random()*2):hcp<=12?Math.floor(Math.random()*3):1+Math.floor(Math.random()*3);
-    // Every hole must be reachable in `par` shots of 9 — i.e. par-3 ≤ 9,
-    // par-4 ≤ 18 (9+9), par-5 ≤ 27 (9+9+9). Caps below stop the generator
-    // from producing par-4s in the 19+ range.
-    const reachMax=par*9;
+    // Reachability: one slide per stroke before the two putts, 9 max a slide
+    // → par-3 ≤ 9, par-4 ≤ 18, par-5 ≤ 27.
+    const reachMax=(par-2)*9;
     const lo=Math.max(2,Math.min(reachMax,base));
     const hi=Math.min(reachMax,Math.max(lo,lo+spread));
     return{num:i+1,par,range:[lo,hi]};});
-  for(let pass=0;pass<20;pass++){const seen=new Set();let clean=true;holes.forEach(h=>{const key=`${h.range[0]}-${h.range[1]}`;if(seen.has(key)){clean=false;const lo=h.range[0],hi=h.range[1];let fixed=false;for(let dist=1;dist<10&&!fixed;dist++){for(let dlo=-dist;dlo<=dist&&!fixed;dlo++){for(let dhi=-dist;dhi<=dist;dhi++){if(Math.abs(dlo)+Math.abs(dhi)!==dist)continue;const nl=lo+dlo,nh=hi+dhi;if(nl<2||nh>dm.mx||nl>nh)continue;if(h.par===3&&nl!==nh)continue;if(nh-nl>Math.max(1,hi-lo))continue;if(!seen.has(`${nl}-${nh}`)){h.range=[nl,nh];fixed=true;break;}}}}}seen.add(`${h.range[0]}-${h.range[1]}`);});if(clean)break;}
+  // No two holes on a course share a range. Each clash moves to the nearest
+  // free range, first without widening the hole, then allowing it. Par 3s pick
+  // first: they only have eight single numbers to choose from.
+  const key=(a,b)=>`${a}-${b}`;
+  const used=new Set();
+  [...holes].sort((a,b)=>a.par-b.par).forEach(h=>{
+    const[lo,hi]=h.range;if(!used.has(key(lo,hi))){used.add(key(lo,hi));return;}
+    const cap=Math.min(dm.mx,(h.par-2)*9);
+    for(const maxW of[Math.max(1,hi-lo),4])for(let dist=1;dist<16;dist++)for(let dlo=-dist;dlo<=dist;dlo++)for(const dhi of[dist-Math.abs(dlo),Math.abs(dlo)-dist]){
+      const nl=lo+dlo,nh=hi+dhi;
+      if(nl<2||nh>cap||nl>nh||nh-nl>maxW||(h.par===3&&nl!==nh)||used.has(key(nl,nh)))continue;
+      h.range=[nl,nh];used.add(key(nl,nh));return;
+    }
+  });
   return{name,level:difficulty,holes,generated:true};
 }

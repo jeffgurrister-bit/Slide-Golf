@@ -7,7 +7,7 @@ export const S1_PLAYOFFS=[
   [33,4,7,"Lanfear Oaks","QF","Josh Baker",70,"Jon Basorka",79,"Jon Basorka",-1],
   [34,5,8,"Maitland Palms","SF","Ryan Hangartner",66,"Jeff Gurrister",64,"Jeff Gurrister",-2],
   [35,5,8,"Maitland Palms","SF","Jimmie Perkins",69,"Jon Basorka",81,"Jimmie Perkins",-12],
-  [36,6,9,"Nebraska","F","Jeff Gurrister",null,"Jimmie Perkins",null,null,null]
+  [36,6,9,"Nebraska","F","Jeff Gurrister",62,"Jimmie Perkins",67,"Jeff Gurrister",-5]
 ];
 
 // ─── LEAGUE FORMAT OPTIONS ──────────────────────────────
@@ -28,11 +28,15 @@ export const MAX_LEAGUE_PLAYERS = 12;
 // Allowed playoff size overrides. 0 = no playoffs, league ends after RR.
 export const PLAYOFF_SIZE_OPTIONS = [0, 2, 4, 8];
 // Returns the effective playoff size for a league. If override is null/undefined,
-// uses the format default. If override is 0, no playoffs.
+// uses the format default. If override is 0, no playoffs. Always clamped to a
+// bracket the current player count can actually fill (so "Top 8" in a 5-player
+// league becomes a Top 4, not a bracket with empty seats).
+const BRACKET_SIZES = [8, 7, 6, 4, 2];
 export function effectivePlayoffSize(league) {
-  const fmt = LEAGUE_FORMATS[league.players?.length];
-  if (league.playoffSizeOverride != null) return league.playoffSizeOverride;
-  return fmt?.playoffSize ?? 0;
+  const n = league.players?.length || 0;
+  const want = league.playoffSizeOverride != null ? league.playoffSizeOverride : (LEAGUE_FORMATS[n]?.playoffSize ?? 2);
+  if (want === 0) return 0;
+  return BRACKET_SIZES.find(x => x <= Math.min(want, n)) || 0;
 }
 
 // ─── PLAYOFF BRACKET BUILDER ────────────────────────────
@@ -135,41 +139,36 @@ export function generateRRSchedule(players, scheduleType = "single") {
 // ─── COMPUTE STANDINGS ─────────────────────────────────
 // Sort tiebreakers: (1) points desc, (2) diff vs par asc, (3) head-to-head
 // record between the tied pair, (4) total score asc, (5) name asc.
+// Results against someone who has since left the league still count for the
+// player who stayed. Forfeits without a card count in W/L but not in scoring.
+const r1 = v => Math.round(v * 10) / 10;
 export function computeStandings(players, matches) {
   const stats = {};
   const h2h = {}; // h2h[a][b] = wins by a over b
-  players.forEach(p => {
-    stats[p] = { player: p, pts: 0, w: 0, l: 0, t: 0, gp: 0, totalScore: 0, totalPar: 0 };
+  (players || []).forEach(p => {
+    stats[p] = { player: p, pts: 0, w: 0, l: 0, t: 0, gp: 0, scored: 0, totalScore: 0, totalPar: 0 };
     h2h[p] = {};
   });
   matches.forEach(m => {
     if (m.status !== "complete" || m.roundType !== "regular") return;
-    const { player1: p1, player2: p2 } = m;
-    if (!stats[p1] || !stats[p2]) return;
-    stats[p1].gp++; stats[p2].gp++;
-    // Use adjusted totals when handicap scoring was applied so the +/- diff
-    // column reflects the same number that decided the winner. Falls back
-    // to raw totals for non-handicap matches.
-    const p1T = m.handicapApplied && m.p1Adj != null ? m.p1Adj : (m.p1Total || 0);
-    const p2T = m.handicapApplied && m.p2Adj != null ? m.p2Adj : (m.p2Total || 0);
-    stats[p1].totalScore += p1T; stats[p2].totalScore += p2T;
-    stats[p1].totalPar += (m.p1Par || 0); stats[p2].totalPar += (m.p2Par || 0);
-    if (m.winner === p1) {
-      stats[p1].pts += 2; stats[p1].w++; stats[p2].l++;
-      h2h[p1][p2] = (h2h[p1][p2] || 0) + 1;
-    } else if (m.winner === p2) {
-      stats[p2].pts += 2; stats[p2].w++; stats[p1].l++;
-      h2h[p2][p1] = (h2h[p2][p1] || 0) + 1;
-    } else if (m.winner === "Tie") {
-      stats[p1].pts++; stats[p2].pts++; stats[p1].t++; stats[p2].t++;
-    } else if (m.doubleForfeit) {
-      // Both no-showed: no points, but counts as a loss against each player's
-      // record so the no-show is reflected in their win/loss line.
-      stats[p1].l++; stats[p2].l++;
-    }
+    [["player1", "player2", "p1"], ["player2", "player1", "p2"]].forEach(([mine, theirs, k]) => {
+      const me = m[mine], opp = m[theirs], s = stats[me];
+      if (!s) return;
+      s.gp++;
+      if (m[k + "Total"] != null) {
+        // Adjusted totals when handicap scoring applied, so +/- reflects the
+        // same number that decided the winner.
+        s.scored++;
+        s.totalScore += m.handicapApplied && m[k + "Adj"] != null ? m[k + "Adj"] : m[k + "Total"];
+        s.totalPar += m[k + "Par"] || 0;
+      }
+      if (m.winner === "Tie") { s.pts++; s.t++; }
+      else if (m.winner === me) { s.pts += 2; s.w++; h2h[me][opp] = (h2h[me][opp] || 0) + 1; }
+      else s.l++; // lost, or a double forfeit (both no-showed: no points, a loss each)
+    });
   });
   return Object.values(stats)
-    .map(s => ({ ...s, diff: s.totalScore - s.totalPar, avg: s.gp ? Math.round(s.totalScore / s.gp * 10) / 10 : 0 }))
+    .map(s => ({ ...s, totalScore: r1(s.totalScore), diff: r1(s.totalScore - s.totalPar), avg: s.scored ? r1(s.totalScore / s.scored) : 0 }))
     .sort((a, b) => {
       if (b.pts !== a.pts) return b.pts - a.pts;
       if (a.diff !== b.diff) return a.diff - b.diff;
@@ -178,4 +177,83 @@ export function computeStandings(players, matches) {
       if (a.totalScore !== b.totalScore) return a.totalScore - b.totalScore;
       return a.player.localeCompare(b.player);
     });
+}
+
+// ─── MATCH RESULT ──────────────────────────────────────
+// Fields to write when both totals are in. h1/h2 are the players' league
+// handicaps (null = none). Shared by saving a round and editing one so the
+// two can never disagree.
+export function matchResult(m, useHcp, h1, h2) {
+  const a1 = useHcp && h1 != null ? r1(m.p1Total - h1) : m.p1Total;
+  const a2 = useHcp && h2 != null ? r1(m.p2Total - h2) : m.p2Total;
+  const out = useHcp ? { p1Adj: a1, p2Adj: a2, handicapApplied: true } : {};
+  out.winner = a1 < a2 ? m.player1 : a2 < a1 ? m.player2 : "Tie";
+  out.margin = r1(Math.abs(a1 - a2));
+  return out;
+}
+
+// Has anything happened in this match yet (a card in, or a decision made)?
+export const matchStarted = m => m.status === "complete" || m.p1Total != null || m.p2Total != null;
+
+// When a match auto-forfeits, or null for never. Catch-up matches have made-up
+// round numbers past the schedule, so only an explicit extension applies.
+const DAY = 86_400_000;
+export function matchDeadline(lg, m) {
+  if (!lg.weeklyDeadlineDays || !lg.startedAt || m.roundType !== "regular") return null;
+  if (m.deadlineOverride) return m.deadlineOverride;
+  if (m.catchUp) return null;
+  return lg.startedAt + (m.round - 1) * 7 * DAY + lg.weeklyDeadlineDays * DAY;
+}
+
+// ─── LEAGUE PROGRESSION ────────────────────────────────
+// Given a league and all its matches, returns what has to be written next, or
+// null if nothing does:
+//   { create: [match docs with ids], slots: [{id, patch}], status, champion }
+// Pure and idempotent: App runs it on every snapshot, so a season can never
+// get stuck because one phone went offline half way through an update.
+export const playoffMatchId = (leagueId, m) => `${leagueId}_po_${m.roundType}${m.matchNum}`;
+export function leagueProgress(lg, matches) {
+  const out = { create: [], slots: [], status: null, champion: null };
+  if (lg.status === "active") {
+    const reg = matches.filter(m => m.roundType === "regular");
+    if (!reg.length || !reg.every(m => m.status === "complete")) return null;
+    if (matches.length > reg.length) return { ...out, status: "playoffs" };
+    const seeds = computeStandings(lg.players, reg);
+    const ps = effectivePlayoffSize(lg);
+    if (ps === 0) return { ...out, status: "complete", champion: seeds[0]?.player || null };
+    const lastRound = Math.max(lg.totalRounds || 0, ...reg.map(m => m.round || 0));
+    out.create = buildPlayoffMatches(lg.id, lastRound, seeds.slice(0, ps), null, { playoffSize: ps, championshipCourse: lg.championshipCourse })
+      .map(m => ({ ...m, id: playoffMatchId(lg.id, m) }));
+    return { ...out, status: "playoffs" };
+  }
+  if (lg.status !== "playoffs") return null;
+  const ps = effectivePlayoffSize(lg);
+  matches.forEach(m => {
+    const slot = nextPlayoffSlot(m, ps);
+    if (!slot) return;
+    const next = matches.find(x => x.roundType === slot.roundType && x.matchNum === slot.matchNum);
+    if (!next || matchStarted(next)) return;
+    // Winner goes through; an undecided (or reset) match leaves the seat open.
+    const who = m.status === "complete" && m.winner && m.winner !== "Tie" ? m.winner : null;
+    if ((next[slot.slot] || null) !== who) out.slots.push({ id: next.id, patch: { [slot.slot]: who } });
+  });
+  const final = matches.find(m => m.roundType === "F");
+  if (final?.status === "complete" && final.winner && final.winner !== "Tie") { out.status = "complete"; out.champion = final.winner; }
+  return out.status || out.slots.length ? out : null;
+}
+
+// ─── HEAD-TO-HEAD ──────────────────────────────────────
+// Every league result for one player grouped by opponent, Season 1 included.
+export function headToHead(player, matches) {
+  const rec = {};
+  const add = (a, b, winner) => {
+    if (a !== player && b !== player) return;
+    const opp = a === player ? b : a;
+    const o = rec[opp] = rec[opp] || { opp, w: 0, l: 0, t: 0 };
+    if (winner === "Tie") o.t++; else if (winner === player) o.w++; else o.l++;
+  };
+  S1_RESULTS.forEach(g => add(g[4], g[6], g[8]));
+  S1_PLAYOFFS.forEach(g => g[9] && add(g[5], g[7], g[9]));
+  (matches || []).forEach(m => { if (m.status === "complete" && m.player1 && m.player2) add(m.player1, m.player2, m.winner); });
+  return Object.values(rec).sort((a, b) => (b.w + b.l + b.t) - (a.w + a.l + a.t) || b.w - a.w || a.opp.localeCompare(b.opp));
 }
