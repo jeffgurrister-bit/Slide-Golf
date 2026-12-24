@@ -146,7 +146,7 @@ export default function RoundDetailOverlay({
         </>}
 
         {!editingRound && isMyRound && <div style={{padding:"8px 16px 16px",borderTop:`1px solid ${C.border}`}}>
-          <button onClick={()=>{if(confirm(`Delete this round?`)){deleteRoundFromDB(detailRound.id);closeRoundDetail();}}} style={{background:"transparent",border:`1px solid rgba(239,68,68,0.3)`,color:C.red,borderRadius:8,padding:"8px 16px",cursor:"pointer",fontSize:11,width:"100%"}}>🗑 Delete Round</button>
+          <button onClick={()=>{if(confirm(`Delete this round?${detailRound.sealedMatchId?" The league match result stays as it is.":""}`)){deleteRoundFromDB(detailRound.id);closeRoundDetail();}}} style={{background:"transparent",border:`1px solid rgba(239,68,68,0.3)`,color:C.red,borderRadius:8,padding:"8px 16px",cursor:"pointer",fontSize:11,width:"100%"}}>🗑 Delete Round</button>
         </div>}
       </div>
     </div>

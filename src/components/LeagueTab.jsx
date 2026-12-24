@@ -1,7 +1,7 @@
 import { useState } from "react";
-import { S1_STANDINGS, S1_RESULTS, S1_PLAYOFFS, LEAGUE_FORMATS, MIN_LEAGUE_PLAYERS, MAX_LEAGUE_PLAYERS, PLAYOFF_SIZE_OPTIONS, effectivePlayoffSize, computeStandings, generateRRSchedule } from "../data/league.js";
+import { S1_STANDINGS, S1_RESULTS, S1_PLAYOFFS, LEAGUE_FORMATS, MIN_LEAGUE_PLAYERS, MAX_LEAGUE_PLAYERS, PLAYOFF_SIZE_OPTIONS, effectivePlayoffSize, computeStandings, generateRRSchedule, matchStarted } from "../data/league.js";
 import { C, btnS, inputS } from "../utils/theme.js";
-import { effectiveMatchType, championshipFingerprints } from "../utils/helpers.jsx";
+import { leagueHandicap, fmtHcp } from "../utils/helpers.jsx";
 
 export default function LeagueTab({
   me, leagueView, setLeagueView, leagueRdFilter, setLeagueRdFilter,
@@ -10,7 +10,8 @@ export default function LeagueTab({
   selectedLeague, setSelectedLeague,
   openPlayerProfile,
   renameLeague, swapWeekCourse, setMatchCourse, resetMatch, forfeitMatch, setLeagueHandicap,
-  extendMatchDeadline, replacePlayer, addPlayerMidSeason, removePlayerMidSeason
+  extendMatchDeadline, replacePlayer, addPlayerMidSeason, removePlayerMidSeason,
+  playerNames, settleTie, leaveLeague
 }) {
   const [showCreate, setShowCreate] = useState(false);
   const [showJoinCode, setShowJoinCode] = useState(false);
@@ -31,7 +32,7 @@ export default function LeagueTab({
   const [forfeitTarget, setForfeitTarget] = useState(null); // matchId
   const [hcpDrafts, setHcpDrafts] = useState({}); // { player: stringValue }
   const [nickDrafts, setNickDrafts] = useState({}); // { player: stringValue }
-  const [manageDeadline, setManageDeadline] = useState("");
+  const [manageDeadline, setManageDeadline] = useState(null); // null = not being edited
   const [addPlayerName, setAddPlayerName] = useState("");
   const [replaceFrom, setReplaceFrom] = useState("");
   const [replaceTo, setReplaceTo] = useState("");
@@ -43,73 +44,27 @@ export default function LeagueTab({
     const n = curLeague.nicknames[player];
     return n ? n : player;
   };
-  const champFps = championshipFingerprints(leagueMatches);
 
   const myLeagues = (leagues || []).filter(lg => lg.players?.includes(me));
-  const isSeason1 = selectedLeague === "s1" || (!selectedLeague && myLeagues.length === 0);
-  const curLeague = isSeason1 ? null : myLeagues.find(lg => lg.id === selectedLeague);
+  const curLeague = myLeagues.find(lg => lg.id === selectedLeague);
+  const isSeason1 = !curLeague;
   const curMatches = curLeague ? (leagueMatches || []).filter(m => m.leagueId === curLeague.id) : [];
   const dynStandings = curLeague ? computeStandings(curLeague.players || [], curMatches) : [];
 
-  // S1 Finals — completion derived from hardcoded data OR from saved championship
-  // rounds in Firestore (matchType === "championship", Nebraska, both finalists).
-  const s1FinalRaw = S1_PLAYOFFS.find(g => g[4] === "F");
-  const s1FinalP1 = s1FinalRaw?.[5], s1FinalP2 = s1FinalRaw?.[7];
-  // Accept any round whose effective matchType is "championship" — covers
-  // explicit tags AND the hidden-Nebraska fallback for legacy saves.
-  const champRoundFor = (name) => (rounds || [])
-    .filter(r => r.player === name && r.course === "Nebraska" && effectiveMatchType(r, champFps) === "championship")
-    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))[0];
-  const p1ChampRd = s1FinalP1 && champRoundFor(s1FinalP1);
-  const p2ChampRd = s1FinalP2 && champRoundFor(s1FinalP2);
-  const s1Final = (() => {
-    if (s1FinalRaw?.[9] != null) return s1FinalRaw;
-    if (p1ChampRd && p2ChampRd) {
-      const t1 = p1ChampRd.total, t2 = p2ChampRd.total;
-      const winner = t1 < t2 ? s1FinalP1 : t2 < t1 ? s1FinalP2 : "Tie";
-      const diff = winner === "Tie" ? 0 : (winner === s1FinalP1 ? t1 - t2 : t2 - t1);
-      return [...s1FinalRaw.slice(0, 6), t1, s1FinalRaw[7], t2, winner, diff];
-    }
-    return s1FinalRaw;
-  })();
-  const s1FinalComplete = s1Final?.[9] != null;
-  const s1Champion = s1Final?.[9];
-  const canPlayS1Final = !s1FinalComplete && s1FinalP1 && s1FinalP2 && (me === s1FinalP1 || me === s1FinalP2) && !((me === s1FinalP1 && p1ChampRd) || (me === s1FinalP2 && p2ChampRd));
-  const s1Status = s1FinalComplete ? "Complete" : "Finals";
+  const s1Final = S1_PLAYOFFS.find(g => g[4] === "F");
+  const s1Champion = s1Final[9];
+
+  const iPlayed = m => (m.player1===me&&m.p1Total!=null)||(m.player2===me&&m.p2Total!=null);
+  // What to show as a player's score: hidden from the other side until both are
+  // in, with the handicap-adjusted number alongside when that decided it.
+  const scoreText = (m, k) => {
+    const t = m[k+"Total"]; if (t == null) return "";
+    if (m.status !== "complete" && m[k==="p1"?"player1":"player2"] !== me) return "🔒";
+    return m.status==="complete"&&m.handicapApplied&&m[k+"Adj"]!=null&&m[k+"Adj"]!==t ? `${t} (${m[k+"Adj"]})` : String(t);
+  };
+  const outcome = m => m.winner==="Tie" ? "Tie" : m.doubleForfeit||!m.winner ? "Double forfeit" : `${nick(m.winner)}${m.forfeit?" (forfeit)":m.suddenDeath?" (sudden death)":""}`;
 
   // ─── (forms inlined in render below) ───────────────────
-
-  // ─── S1 CHAMPIONSHIP PRE-MATCH ────────────────────────
-  const ChampPreMatch = () => {
-    const jeff = S1_STANDINGS.find(s=>s.p==="Jeff Gurrister");
-    const jimmie = S1_STANDINGS.find(s=>s.p==="Jimmie Perkins");
-    return (
-      <div style={{background:"linear-gradient(135deg,#2a1a00,#1a0f00,#2a1a00)",borderRadius:16,padding:20,border:"2px solid #d4b84a",position:"relative",overflow:"hidden"}}>
-        <div style={{position:"absolute",top:0,left:0,right:0,bottom:0,background:"radial-gradient(ellipse at 50% 0%, rgba(212,184,74,0.15) 0%, transparent 70%)",pointerEvents:"none"}}/>
-        <div style={{textAlign:"center",position:"relative",zIndex:1}}>
-          <div style={{fontSize:11,color:"#d4b84a",textTransform:"uppercase",letterSpacing:4,fontWeight:600}}>Season 1</div>
-          <div style={{fontSize:28,fontWeight:900,color:"#fff",marginTop:4,textShadow:"0 0 20px rgba(212,184,74,0.4)"}}>🏆 CHAMPIONSHIP 🏆</div>
-          <div style={{fontSize:13,color:"#d4b84a",marginTop:4,letterSpacing:2}}>Nebraska</div>
-          <div style={{display:"grid",gridTemplateColumns:"1fr auto 1fr",gap:8,marginTop:20,alignItems:"center"}}>
-            <div style={{textAlign:"center"}}>
-              <div style={{fontSize:18,fontWeight:800,color:"#fff"}}>Jeff Gurrister</div>
-              <div style={{fontSize:10,color:"#d4b84a",marginTop:2}}>#4 Seed</div>
-              <div style={{marginTop:8,fontSize:11,color:C.muted}}><div>{jeff?.w}W-{jeff?.l}L · {jeff?.aScr} avg</div><div style={{color:C.greenLt,marginTop:2}}>Beat Tyler (-10)</div><div style={{color:C.greenLt}}>Beat Ryan (-2)</div></div>
-            </div>
-            <div style={{fontSize:24,fontWeight:900,color:"#d4b84a",padding:"0 8px"}}>VS</div>
-            <div style={{textAlign:"center"}}>
-              <div style={{fontSize:18,fontWeight:800,color:"#fff"}}>Jimmie Perkins</div>
-              <div style={{fontSize:10,color:"#d4b84a",marginTop:2}}>#2 Seed</div>
-              <div style={{marginTop:8,fontSize:11,color:C.muted}}><div>{jimmie?.w}W-{jimmie?.l}L-{jimmie?.t}T · {jimmie?.aScr} avg</div><div style={{color:C.greenLt,marginTop:2}}>Beat Jacob (-4)</div><div style={{color:C.greenLt}}>Beat Jon (-12)</div></div>
-            </div>
-          </div>
-          {canPlayS1Final && <button onClick={()=>playLeagueMatch&&playLeagueMatch("s1-final")} style={{marginTop:20,padding:"16px 40px",fontSize:18,fontWeight:900,borderRadius:12,border:"2px solid #d4b84a",background:"linear-gradient(135deg,#2d6a2d,#1e4a1e)",color:"#fff",cursor:"pointer",letterSpacing:2,textTransform:"uppercase",boxShadow:"0 0 30px rgba(212,184,74,0.3)"}}>⛳ TEE OFF</button>}
-          {!canPlayS1Final && !s1FinalComplete && (me === s1FinalP1 || me === s1FinalP2) && ((me === s1FinalP1 && p1ChampRd) || (me === s1FinalP2 && p2ChampRd)) && <div style={{marginTop:16,fontSize:12,color:C.greenLt,fontWeight:600}}>✓ You played — waiting for opponent</div>}
-          {!canPlayS1Final && !s1FinalComplete && !((me === s1FinalP1 && p1ChampRd) || (me === s1FinalP2 && p2ChampRd)) && <div style={{marginTop:16,fontSize:12,color:C.muted}}>Championship awaits...</div>}
-        </div>
-      </div>
-    );
-  };
 
   // ─── S1 CHAMPION CELEBRATION ──────────────────────────
   const ChampCelebration = () => (
@@ -132,10 +87,10 @@ export default function LeagueTab({
   const Season1View = () => {
     const filtered = leagueRdFilter==="all"?S1_RESULTS:S1_RESULTS.filter(r=>r[2]===parseInt(leagueRdFilter));
     return (<div style={{display:"flex",flexDirection:"column",gap:14}}>
-      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}><h2 style={{margin:0,fontSize:18}}>🏆 Season 1</h2><span style={{background:s1FinalComplete?"rgba(74,170,74,0.2)":"rgba(212,184,74,0.2)",color:s1FinalComplete?C.greenLt:C.gold,padding:"3px 10px",borderRadius:12,fontSize:11,fontWeight:600}}>{s1Status}</span></div>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}><h2 style={{margin:0,fontSize:18}}>🏆 Season 1</h2><span style={{background:"rgba(74,170,74,0.2)",color:C.greenLt,padding:"3px 10px",borderRadius:12,fontSize:11,fontWeight:600}}>Complete</span></div>
       <div style={{display:"flex",gap:4}}>{[["standings","Standings"],["results","Results"],["bracket","Bracket"]].map(([k,l])=>(<button key={k} onClick={()=>setLeagueView(k)} style={{flex:1,padding:"8px 4px",borderRadius:8,border:leagueView===k?`2px solid ${C.greenLt}`:`1px solid ${C.border}`,background:leagueView===k?C.accent:C.card,color:leagueView===k?C.white:C.muted,cursor:"pointer",fontSize:12,fontWeight:600}}>{l}</button>))}</div>
 
-      {leagueView==="standings"&&<div style={{background:C.card,borderRadius:12,border:`1px solid ${C.border}`,overflow:"hidden"}}><div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",fontSize:11,minWidth:520}}><thead><tr style={{background:C.accent}}><th style={{padding:"8px 6px",textAlign:"left"}}>#</th><th style={{padding:"8px 4px",textAlign:"left"}}>Player</th><th style={{padding:"8px 4px",textAlign:"center"}}>Pts</th><th style={{padding:"8px 4px",textAlign:"center"}}>W</th><th style={{padding:"8px 4px",textAlign:"center"}}>L</th><th style={{padding:"8px 4px",textAlign:"center"}}>T</th><th style={{padding:"8px 4px",textAlign:"center"}}>Adj+/-</th><th style={{padding:"8px 4px",textAlign:"center"}}>Avg</th><th style={{padding:"8px 4px",textAlign:"center"}}>Tot</th></tr></thead><tbody>{S1_STANDINGS.map((s,i)=>(<tr key={s.p} style={{borderTop:`1px solid ${C.border}`,background:i<7?"rgba(74,170,74,0.04)":"transparent"}}><td style={{padding:"8px 6px",fontWeight:700,color:i===0?C.gold:i<7?C.greenLt:C.muted}}>{i+1}</td><td style={{padding:"8px 4px",fontWeight:600,fontSize:11}}>{s.p}{s.seed>0&&<span style={{fontSize:9,color:C.gold,marginLeft:4}}>#{s.seed}</span>}{s1FinalComplete&&s.p===s1Champion&&<span style={{fontSize:9,marginLeft:4}}>🏆</span>}</td><td style={{padding:"8px 4px",textAlign:"center",fontWeight:700,color:C.gold}}>{s.pts}</td><td style={{padding:"8px 4px",textAlign:"center",color:C.greenLt}}>{s.w}</td><td style={{padding:"8px 4px",textAlign:"center",color:C.red}}>{s.l}</td><td style={{padding:"8px 4px",textAlign:"center",color:C.muted}}>{s.t}</td><td style={{padding:"8px 4px",textAlign:"center",fontWeight:700,color:s.tAdj<0?C.greenLt:s.tAdj>0?C.red:C.muted}}>{s.tAdj>0?`+${s.tAdj}`:s.tAdj}</td><td style={{padding:"8px 4px",textAlign:"center"}}>{s.aScr}</td><td style={{padding:"8px 4px",textAlign:"center",color:C.muted}}>{s.tScr}</td></tr>))}</tbody></table></div><div style={{padding:"8px 12px",background:C.card2,fontSize:10,color:C.muted,borderTop:`1px solid ${C.border}`}}>Top 7 qualify for playoffs · Win=2pts, Tie=1pt</div></div>}
+      {leagueView==="standings"&&<div style={{background:C.card,borderRadius:12,border:`1px solid ${C.border}`,overflow:"hidden"}}><div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",fontSize:11,minWidth:520}}><thead><tr style={{background:C.accent}}><th style={{padding:"8px 6px",textAlign:"left"}}>#</th><th style={{padding:"8px 4px",textAlign:"left"}}>Player</th><th style={{padding:"8px 4px",textAlign:"center"}}>Pts</th><th style={{padding:"8px 4px",textAlign:"center"}}>W</th><th style={{padding:"8px 4px",textAlign:"center"}}>L</th><th style={{padding:"8px 4px",textAlign:"center"}}>T</th><th style={{padding:"8px 4px",textAlign:"center"}}>Adj+/-</th><th style={{padding:"8px 4px",textAlign:"center"}}>Avg</th><th style={{padding:"8px 4px",textAlign:"center"}}>Tot</th></tr></thead><tbody>{S1_STANDINGS.map((s,i)=>(<tr key={s.p} style={{borderTop:`1px solid ${C.border}`,background:i<7?"rgba(74,170,74,0.04)":"transparent"}}><td style={{padding:"8px 6px",fontWeight:700,color:i===0?C.gold:i<7?C.greenLt:C.muted}}>{i+1}</td><td style={{padding:"8px 4px",fontWeight:600,fontSize:11}}>{s.p}{s.seed>0&&<span style={{fontSize:9,color:C.gold,marginLeft:4}}>#{s.seed}</span>}{s.p===s1Champion&&<span style={{fontSize:9,marginLeft:4}}>🏆</span>}</td><td style={{padding:"8px 4px",textAlign:"center",fontWeight:700,color:C.gold}}>{s.pts}</td><td style={{padding:"8px 4px",textAlign:"center",color:C.greenLt}}>{s.w}</td><td style={{padding:"8px 4px",textAlign:"center",color:C.red}}>{s.l}</td><td style={{padding:"8px 4px",textAlign:"center",color:C.muted}}>{s.t}</td><td style={{padding:"8px 4px",textAlign:"center",fontWeight:700,color:s.tAdj<0?C.red:s.tAdj>0?C.greenLt:C.muted}}>{s.tAdj>0?`+${s.tAdj}`:s.tAdj}</td><td style={{padding:"8px 4px",textAlign:"center"}}>{s.aScr}</td><td style={{padding:"8px 4px",textAlign:"center",color:C.muted}}>{s.tScr}</td></tr>))}</tbody></table></div><div style={{padding:"8px 12px",background:C.card2,fontSize:10,color:C.muted,borderTop:`1px solid ${C.border}`}}>Top 7 qualify for playoffs · Win=2pts, Tie=1pt</div></div>}
 
       {leagueView==="results"&&<><div style={{display:"flex",gap:4,flexWrap:"wrap"}}><button onClick={()=>setLeagueRdFilter("all")} style={{padding:"5px 10px",borderRadius:6,border:leagueRdFilter==="all"?`2px solid ${C.greenLt}`:`1px solid ${C.border}`,background:leagueRdFilter==="all"?C.accent:C.card2,color:C.text,cursor:"pointer",fontSize:10,fontWeight:600}}>All</button>{[1,2,3,4,5,6].map(rd=>(<button key={rd} onClick={()=>setLeagueRdFilter(String(rd))} style={{padding:"5px 10px",borderRadius:6,border:leagueRdFilter===String(rd)?`2px solid ${C.greenLt}`:`1px solid ${C.border}`,background:leagueRdFilter===String(rd)?C.accent:C.card2,color:C.text,cursor:"pointer",fontSize:10,fontWeight:600}}>R{rd}</button>))}</div>{filtered.map(r=>{const[gm,wk,rd,course,p1,s1,p2,s2,winner,diff]=r;return<div key={gm} style={{background:C.card,borderRadius:8,padding:"10px 12px",border:`1px solid ${C.border}`,display:"flex",justifyContent:"space-between",alignItems:"center",fontSize:12}}><div style={{flex:1}}><div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}><span style={{fontWeight:winner===p1?700:400,color:winner===p1?C.greenLt:C.text}}>{p1}</span><span style={{fontWeight:700,fontSize:14}}>{s1}</span></div><div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginTop:2}}><span style={{fontWeight:winner===p2?700:400,color:winner===p2?C.greenLt:C.text}}>{p2}</span><span style={{fontWeight:700,fontSize:14}}>{s2}</span></div></div><div style={{textAlign:"right",marginLeft:12,minWidth:80}}><div style={{fontSize:10,color:C.muted}}>{course}</div><div style={{fontSize:10,color:C.muted}}>Wk{wk} R{rd} Gm{gm}</div><div style={{fontWeight:700,fontSize:11,color:winner==="Tie"?C.muted:C.gold,marginTop:2}}>{winner==="Tie"?"Tie":diff}</div></div></div>;})}</>}
 
@@ -145,7 +100,7 @@ export default function LeagueTab({
         <div style={{fontSize:13,fontWeight:700,color:C.muted,textTransform:"uppercase",letterSpacing:2,marginTop:8}}>Semifinals</div>
         {S1_PLAYOFFS.filter(g=>g[4]==="SF").map(g=>{const[gm,,,course,,p1,s1,p2,s2,winner,diff]=g;return<div key={gm} style={{background:C.card,borderRadius:8,padding:10,border:`1px solid ${C.border}`}}><div style={{fontSize:10,color:C.muted,marginBottom:4}}>{course} · Game {gm}</div><div style={{display:"flex",justifyContent:"space-between"}}><span style={{fontWeight:winner===p1?700:600,color:winner===p1?C.greenLt:C.text}}>{p1}</span><span style={{fontWeight:700}}>{s1??""}</span></div><div style={{display:"flex",justifyContent:"space-between"}}><span style={{fontWeight:winner===p2?700:600,color:winner===p2?C.greenLt:C.text}}>{p2}</span><span style={{fontWeight:700}}>{s2??""}</span></div>{winner&&<div style={{textAlign:"right",fontSize:10,color:C.gold,marginTop:4}}>Winner: {winner} ({diff})</div>}</div>;})}
         <div style={{fontSize:13,fontWeight:700,color:"#d4b84a",textTransform:"uppercase",letterSpacing:2,marginTop:8}}>🏆 Championship</div>
-        {s1FinalComplete ? <ChampCelebration/> : <ChampPreMatch/>}
+        {ChampCelebration()}
       </div>}
     </div>);
   };
@@ -235,6 +190,7 @@ export default function LeagueTab({
 
       {isCreator && fmt && <div style={{background:C.card,borderRadius:12,padding:14,border:`1px solid ${C.border}`}}><div style={{fontWeight:700,marginBottom:8}}>Ready to Start?</div><div style={{background:C.card2,borderRadius:8,padding:10,marginBottom:10}}><div style={{fontWeight:600,fontSize:13}}>{fmt.name}</div><div style={{fontSize:11,color:C.muted,marginTop:2}}>{fmt.desc}</div><div style={{fontSize:10,color:C.muted,marginTop:4}}>{totalWeeks} week{totalWeeks !== 1 ? "s" : ""} · {schedulePreview?.reduce((s, w) => s + w.length, 0) || 0} regular-season matches</div></div><button onClick={()=>startLeagueSeason(curLeague.id)} disabled={!allCoursesAssigned} style={{...btnS(allCoursesAssigned),width:"100%",padding:14,fontSize:15,opacity:allCoursesAssigned?1:0.5,cursor:allCoursesAssigned?"pointer":"not-allowed"}}>🏆 Start Season</button>{!allCoursesAssigned && <div style={{fontSize:10,color:C.gold,marginTop:6,textAlign:"center"}}>Pick a course for every week first</div>}</div>}
       {!isCreator&&<div style={{textAlign:"center",padding:20,color:C.muted,fontSize:12}}>Waiting for {curLeague.creator} to start...</div>}
+      <button onClick={()=>leaveLeague(curLeague)} style={{background:"transparent",border:"none",color:C.muted,cursor:"pointer",fontSize:11,padding:8}}>{isCreator?"🗑 Delete league":"Leave league"}</button>
     </div>);
   };
 
@@ -244,7 +200,7 @@ export default function LeagueTab({
     const regMatches = curMatches.filter(m=>m.roundType==="regular");
     const poMatches = curMatches.filter(m=>m.roundType!=="regular");
     const done = regMatches.filter(m=>m.status==="complete").length;
-    const myPending = [...regMatches,...poMatches].filter(m=>m.status!=="complete"&&(m.player1===me||m.player2===me));
+    const myPending = [...regMatches,...poMatches].filter(m=>m.status!=="complete"&&m.player1&&m.player2&&(m.player1===me||m.player2===me));
     const isCreator = curLeague.creator === me;
     const handicaps = curLeague.handicaps || {};
     const coursesByRound = curLeague.coursesByRound || [];
@@ -262,9 +218,9 @@ export default function LeagueTab({
           no-playoffs short-circuit at the end of regular season. */}
       {curLeague.status === "complete" && (() => {
         const finalMatch = poMatches.find(m => m.roundType === "F" && m.winner);
-        const champion = finalMatch?.winner || (dynStandings[0]?.player);
+        const champion = finalMatch?.winner || curLeague.champion || dynStandings[0]?.player;
         const finalLine = finalMatch
-          ? `${nick(finalMatch.player1)} ${finalMatch.p1Total ?? "—"}  vs  ${nick(finalMatch.player2)} ${finalMatch.p2Total ?? "—"}`
+          ? `${nick(finalMatch.player1)} ${finalMatch.p1Total ?? "—"}  vs  ${nick(finalMatch.player2)} ${finalMatch.p2Total ?? "—"}${finalMatch.suddenDeath?" · won in sudden death":finalMatch.forfeit?" · by forfeit":""}`
           : `Top of standings · ${regMatches.length} matches played`;
         if (!champion) return null;
         return (
@@ -300,8 +256,8 @@ export default function LeagueTab({
         <div>
           <div style={{fontSize:11,color:C.muted,marginBottom:4}}>Weekly Deadline</div>
           <div style={{display:"flex",gap:6,alignItems:"center"}}>
-            <input value={manageDeadline !== "" ? manageDeadline : (curLeague.weeklyDeadlineDays != null ? String(curLeague.weeklyDeadlineDays) : "")} onChange={e=>setManageDeadline(e.target.value.replace(/[^0-9]/g,""))} placeholder="off" inputMode="numeric" style={{...inputS,width:80}}/>
-            <button onClick={async()=>{const v=manageDeadline.trim()===""?null:parseInt(manageDeadline,10)||null;await updateLeagueConfig(curLeague.id,{weeklyDeadlineDays:v});setManageDeadline("");}} style={{...btnS(true),padding:"6px 12px",fontSize:11}}>Save</button>
+            <input value={manageDeadline ?? String(curLeague.weeklyDeadlineDays ?? "")} onChange={e=>setManageDeadline(e.target.value.replace(/[^0-9]/g,""))} placeholder="off" inputMode="numeric" style={{...inputS,width:80}}/>
+            <button disabled={manageDeadline==null} onClick={async()=>{await updateLeagueConfig(curLeague.id,{weeklyDeadlineDays:parseInt(manageDeadline,10)||null});setManageDeadline(null);}} style={{...btnS(manageDeadline!=null),padding:"6px 12px",fontSize:11,opacity:manageDeadline!=null?1:0.5}}>Save</button>
             <span style={{fontSize:9,color:C.muted}}>{curLeague.weeklyDeadlineDays?`Currently ${curLeague.weeklyDeadlineDays}d / week`:"No deadline"}</span>
           </div>
           <div style={{fontSize:9,color:C.muted,marginTop:4}}>Both miss → both lose. One misses → opponent wins. Use Extend below to grant extensions.</div>
@@ -328,14 +284,14 @@ export default function LeagueTab({
               );
             })}
           </div>
-          <div style={{fontSize:9,color:C.muted,marginTop:6}}>* Already-played matches keep their original course — only pending matches in the week update.</div>
+          <div style={{fontSize:9,color:C.muted,marginTop:6}}>* Matches someone has already played keep their course; the rest of the week updates.</div>
         </div>}
 
         {/* Per-match course override */}
         <div>
           <div style={{fontSize:11,color:C.muted,marginBottom:4}}>Override an Individual Match</div>
           <div style={{display:"flex",flexDirection:"column",gap:4,maxHeight:240,overflowY:"auto"}}>
-            {curMatches.filter(m => m.status !== "complete" && m.player1 && m.player2).sort((a,b) => a.round - b.round || a.matchNum - b.matchNum).map(m => (
+            {curMatches.filter(m => !matchStarted(m) && m.player1 && m.player2).sort((a,b) => a.round - b.round || a.matchNum - b.matchNum).map(m => (
               <div key={m.id} style={{display:"flex",alignItems:"center",gap:6,fontSize:11}}>
                 <div style={{flex:1,minWidth:0}}>
                   <div style={{fontWeight:600,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{nick(m.player1)} vs {nick(m.player2)}</div>
@@ -347,7 +303,7 @@ export default function LeagueTab({
                 </select>
               </div>
             ))}
-            {curMatches.filter(m => m.status !== "complete").length === 0 && <div style={{fontSize:10,color:C.muted,fontStyle:"italic"}}>No pending matches.</div>}
+            {curMatches.filter(m => !matchStarted(m)).length === 0 && <div style={{fontSize:10,color:C.muted,fontStyle:"italic"}}>No pending matches.</div>}
           </div>
         </div>
 
@@ -359,14 +315,15 @@ export default function LeagueTab({
               <div key={m.id} style={{display:"flex",alignItems:"center",gap:6,fontSize:11,background:C.card2,borderRadius:6,padding:"6px 8px"}}>
                 <div style={{flex:1,minWidth:0}}>
                   <div style={{fontWeight:600,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{m.player1?nick(m.player1):"TBD"} vs {m.player2?nick(m.player2):"TBD"}</div>
-                  <div style={{fontSize:9,color:C.muted}}>Wk {m.round} · {m.roundType==="regular"?"Reg":m.roundType} · {m.status==="complete"?<span style={{color:C.greenLt}}>{m.winner==="Tie"?"Tie":m.doubleForfeit?"Double forfeit":`${nick(m.winner)} won`}{m.forfeit?" (forfeit)":""}</span>:<span>pending{m.deadlineOverride?` · ext to ${new Date(m.deadlineOverride).toLocaleDateString()}`:""}</span>}</div>
+                  <div style={{fontSize:9,color:C.muted}}>Wk {m.round} · {m.roundType==="regular"?"Reg":m.roundType} · {m.status==="complete"?<span style={{color:C.greenLt}}>{outcome(m)}</span>:<span>pending{m.deadlineOverride?` · ext to ${new Date(m.deadlineOverride).toLocaleDateString()}`:""}</span>}</div>
                 </div>
                 {m.status === "complete"
                   ? <button onClick={()=>{if(confirm(`Reset this match? Scores will be cleared and players can re-record.`)) resetMatch(m.id);}} style={{...btnS(false),padding:"4px 8px",fontSize:10}}>↺ Reset</button>
                   : (m.player1 && m.player2 && <div style={{display:"flex",gap:4,flexWrap:"wrap",justifyContent:"flex-end"}}>
-                      {curLeague.weeklyDeadlineDays && <button onClick={()=>extendMatchDeadline(m.id, 1)} style={{...btnS(false),padding:"4px 6px",fontSize:10}} title="Extend by 1 day">+1d</button>}
-                      {curLeague.weeklyDeadlineDays && <button onClick={()=>extendMatchDeadline(m.id, 3)} style={{...btnS(false),padding:"4px 6px",fontSize:10}} title="Extend by 3 days">+3d</button>}
+                      {curLeague.weeklyDeadlineDays && m.roundType==="regular" && <button onClick={()=>extendMatchDeadline(m.id, 1)} style={{...btnS(false),padding:"4px 6px",fontSize:10}} title="Extend by 1 day">+1d</button>}
+                      {curLeague.weeklyDeadlineDays && m.roundType==="regular" && <button onClick={()=>extendMatchDeadline(m.id, 3)} style={{...btnS(false),padding:"4px 6px",fontSize:10}} title="Extend by 3 days">+3d</button>}
                       {curLeague.weeklyDeadlineDays && m.deadlineOverride && <button onClick={()=>extendMatchDeadline(m.id, null)} style={{...btnS(false),padding:"4px 6px",fontSize:10,color:C.muted}} title="Clear extension">↺</button>}
+                      {matchStarted(m) && <button onClick={()=>{if(confirm("Reset this match? The card already turned in will be cleared.")) resetMatch(m.id);}} style={{...btnS(false),padding:"4px 8px",fontSize:10}}>↺ Reset</button>}
                       <button onClick={()=>setForfeitTarget(forfeitTarget===m.id?null:m.id)} style={{...btnS(forfeitTarget===m.id),padding:"4px 8px",fontSize:10}}>Forfeit</button>
                     </div>)
                 }
@@ -381,7 +338,7 @@ export default function LeagueTab({
               <div style={{display:"flex",gap:6,flexWrap:"wrap"}}>
                 <button onClick={async()=>{await forfeitMatch(m.id, m.player1); setForfeitTarget(null);}} style={{...btnS(true),padding:"4px 10px",fontSize:11}}>{nick(m.player1)}</button>
                 <button onClick={async()=>{await forfeitMatch(m.id, m.player2); setForfeitTarget(null);}} style={{...btnS(true),padding:"4px 10px",fontSize:11}}>{nick(m.player2)}</button>
-                <button onClick={async()=>{await forfeitMatch(m.id, "Tie"); setForfeitTarget(null);}} style={{...btnS(false),padding:"4px 10px",fontSize:11}}>Tie</button>
+                {m.roundType==="regular"&&<button onClick={async()=>{await forfeitMatch(m.id, "Tie"); setForfeitTarget(null);}} style={{...btnS(false),padding:"4px 10px",fontSize:11}}>Tie</button>}
                 <button onClick={()=>setForfeitTarget(null)} style={{...btnS(false),padding:"4px 10px",fontSize:11,color:C.muted}}>Cancel</button>
               </div>
             </div>;
@@ -421,7 +378,7 @@ export default function LeagueTab({
         {/* Per-player handicap override */}
         <div>
           <div style={{fontSize:11,color:C.muted,marginBottom:4}}>Player Handicaps {curLeague.useHandicapScoring && curLeague.handicapSource==="auto" && <span style={{fontSize:9,color:C.muted}}>(auto from rounds — read only)</span>}</div>
-          <div style={{fontSize:9,color:C.muted,marginBottom:6}}>{curLeague.useHandicapScoring ? (curLeague.handicapSource === "auto" ? "Computed live from each player's saved 18-hole rounds." : "Used to compute adjusted totals when matches are saved.") : "Display only — not used for scoring."}{curLeague.handicapCap != null && ` · Capped at ±${Math.abs(curLeague.handicapCap)}`}</div>
+          <div style={{fontSize:9,color:C.muted,marginBottom:6}}>{curLeague.useHandicapScoring ? (curLeague.handicapSource === "auto" ? "Computed live from each player's saved rounds of this league's length." : "Used to compute adjusted totals when matches are saved.") : "Display only — not used for scoring."}{curLeague.handicapCap != null && ` · Capped at ±${Math.abs(curLeague.handicapCap)}`}</div>
           {curLeague.handicapSource !== "auto" && <div style={{display:"flex",flexDirection:"column",gap:4}}>
             {(curLeague.players||[]).map(p => {
               const current = handicaps[p];
@@ -430,8 +387,8 @@ export default function LeagueTab({
               return (
                 <div key={p} style={{display:"flex",alignItems:"center",gap:6,fontSize:11}}>
                   <div style={{flex:1,fontWeight:600}}>{nick(p)}</div>
-                  <input value={draftVal} onChange={e=>setHcpDrafts(d=>({...d,[draftKey]:e.target.value}))} placeholder="—" inputMode="numeric" style={{...inputS,width:60,textAlign:"center"}}/>
-                  <button onClick={async()=>{const v=draftVal.trim();await setLeagueHandicap(curLeague.id, p, v===""?null:parseInt(v,10));setHcpDrafts(d=>{const n={...d};delete n[draftKey];return n;});}} style={{...btnS(true),padding:"4px 8px",fontSize:10}}>Save</button>
+                  <input value={draftVal} onChange={e=>setHcpDrafts(d=>({...d,[draftKey]:e.target.value}))} placeholder="—" style={{...inputS,width:60,textAlign:"center"}}/>
+                  <button onClick={async()=>{const v=draftVal.trim(),num=v===""?null:Number(v);if(num!=null&&!Number.isFinite(num)){alert("Enter a number like 4 or -2.");return;}await setLeagueHandicap(curLeague.id, p, num);setHcpDrafts(d=>{const n={...d};delete n[draftKey];return n;});}} style={{...btnS(true),padding:"4px 8px",fontSize:10}}>Save</button>
                   {current != null && <button onClick={async()=>{await setLeagueHandicap(curLeague.id, p, null);setHcpDrafts(d=>{const n={...d};delete n[draftKey];return n;});}} style={{...btnS(false),padding:"4px 8px",fontSize:10}}>Clear</button>}
                 </div>
               );
@@ -447,10 +404,13 @@ export default function LeagueTab({
           <div style={{marginBottom:10}}>
             <div style={{fontSize:10,color:C.muted,marginBottom:4}}>Add a player mid-season</div>
             <div style={{display:"flex",gap:6}}>
-              <input value={addPlayerName} onChange={e=>setAddPlayerName(e.target.value)} placeholder="Player name" style={{...inputS,flex:1}}/>
+              <select value={addPlayerName} onChange={e=>setAddPlayerName(e.target.value)} style={{padding:"6px 8px",borderRadius:6,border:`1px solid ${C.border}`,background:C.card2,color:C.text,fontSize:11,flex:1,minWidth:0}}>
+                <option value="">— Pick player —</option>
+                {(playerNames||[]).filter(n => !curLeague.players?.includes(n)).map(n => <option key={n} value={n}>{n}</option>)}
+              </select>
               <button onClick={async()=>{if(!addPlayerName.trim())return;await addPlayerMidSeason(curLeague.id, addPlayerName.trim());setAddPlayerName("");}} style={{...btnS(addPlayerName.trim()),padding:"6px 10px",fontSize:11,opacity:addPlayerName.trim()?1:0.5}}>+ Add</button>
             </div>
-            <div style={{fontSize:9,color:C.muted,marginTop:3}}>Catch-up matches against everyone get appended to the schedule.</div>
+            <div style={{fontSize:9,color:C.muted,marginTop:3}}>They need a profile in the app first. Catch-up matches against everyone get added to the schedule.</div>
           </div>
 
           {/* Replace */}
@@ -462,7 +422,10 @@ export default function LeagueTab({
                 {(curLeague.players||[]).map(p => <option key={p} value={p}>{nick(p)}</option>)}
               </select>
               <span style={{fontSize:11,color:C.muted}}>→</span>
-              <input value={replaceTo} onChange={e=>setReplaceTo(e.target.value)} placeholder="New name" style={{...inputS,flex:1}}/>
+              <select value={replaceTo} onChange={e=>setReplaceTo(e.target.value)} style={{padding:"6px 8px",borderRadius:6,border:`1px solid ${C.border}`,background:C.card2,color:C.text,fontSize:11,flex:1,minWidth:0}}>
+                <option value="">— New player —</option>
+                {(playerNames||[]).filter(n => !curLeague.players?.includes(n)).map(n => <option key={n} value={n}>{n}</option>)}
+              </select>
               <button onClick={async()=>{if(!replaceFrom||!replaceTo.trim())return;await replacePlayer(curLeague.id, replaceFrom, replaceTo.trim());setReplaceFrom("");setReplaceTo("");}} style={{...btnS(replaceFrom&&replaceTo.trim()),padding:"6px 10px",fontSize:11,opacity:(replaceFrom&&replaceTo.trim())?1:0.5}}>Swap</button>
             </div>
             <div style={{fontSize:9,color:C.muted,marginTop:3}}>Pending matches re-point to the new player. Completed stay attributed to the original.</div>
@@ -489,19 +452,19 @@ export default function LeagueTab({
       {/* My pending matches */}
       {leagueView==="standings"&&myPending.length>0&&<div style={{background:"rgba(74,170,74,0.06)",borderRadius:12,padding:14,border:`1px solid ${C.greenLt}`}}>
         <div style={{fontWeight:700,marginBottom:8,fontSize:13}}>🎯 Your Matches</div>
-        {myPending.map(m=>{const opp=m.player1===me?m.player2:m.player1;const iPlayed=(m.player1===me&&m.p1Total!=null)||(m.player2===me&&m.p2Total!=null);const isF=m.roundType==="F";return(<div key={m.id} style={{background:isF?"linear-gradient(135deg,#2a1a00,#1a0f00)":C.card,borderRadius:8,padding:12,border:`1px solid ${isF?"#d4b84a":C.border}`,marginBottom:6}}><div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}><div><div style={{fontWeight:700,fontSize:14,color:isF?"#d4b84a":C.text}}>{isF?"🏆 Championship vs ":"vs "}{nick(opp)}</div><div style={{fontSize:10,color:C.muted}}>Rd {m.round}{m.roundType!=="regular"?` · ${m.roundType}`:""}{m.course?` · ${m.course}`:""}</div></div>{iPlayed?<div style={{fontSize:11,color:C.greenLt,fontWeight:600}}>✓ Played — Waiting for opponent</div>:<button onClick={()=>playLeagueMatch(m.id)} style={{...btnS(true),padding:"8px 16px",fontSize:12}}>⛳ {isF?"TEE OFF":"Play"}</button>}</div></div>);})}
+        {myPending.map(m=>{const opp=m.player1===me?m.player2:m.player1;const isF=m.roundType==="F";return(<div key={m.id} style={{background:isF?"linear-gradient(135deg,#2a1a00,#1a0f00)":C.card,borderRadius:8,padding:12,border:`1px solid ${isF?"#d4b84a":C.border}`,marginBottom:6}}><div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}><div><div style={{fontWeight:700,fontSize:14,color:isF?"#d4b84a":C.text}}>{isF?"🏆 Championship vs ":"vs "}{nick(opp)}</div><div style={{fontSize:10,color:C.muted}}>Rd {m.round}{m.roundType!=="regular"?` · ${m.roundType}`:""}{m.course?` · ${m.course}`:""}{m.nineType?` (${m.nineType} 9)`:""}</div></div>{iPlayed(m)?<div style={{fontSize:11,color:C.greenLt,fontWeight:600}}>✓ Played — Waiting for opponent</div>:<button onClick={()=>playLeagueMatch(m.id)} style={{...btnS(true),padding:"8px 16px",fontSize:12}}>⛳ {isF?"TEE OFF":"Play"}</button>}</div></div>);})}
       </div>}
 
       {/* Standings table */}
-      {leagueView==="standings"&&(()=>{const lgHcps=curLeague.handicaps||{};const ps=effectivePlayoffSize(curLeague);const showHcpCol=curLeague.useHandicapScoring||Object.keys(lgHcps).length>0;return <div style={{background:C.card,borderRadius:12,border:`1px solid ${C.border}`,overflow:"hidden"}}><div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",fontSize:11,minWidth:400}}><thead><tr style={{background:C.accent}}><th style={{padding:"8px 6px",textAlign:"left"}}>#</th><th style={{padding:"8px 4px",textAlign:"left"}}>Player</th>{showHcpCol&&<th style={{padding:"8px 4px",textAlign:"center"}}>HDCP</th>}<th style={{padding:"8px 4px",textAlign:"center"}}>Pts</th><th style={{padding:"8px 4px",textAlign:"center"}}>W</th><th style={{padding:"8px 4px",textAlign:"center"}}>L</th><th style={{padding:"8px 4px",textAlign:"center"}}>T</th><th style={{padding:"8px 4px",textAlign:"center"}}>+/-</th><th style={{padding:"8px 4px",textAlign:"center"}}>Avg</th></tr></thead><tbody>{dynStandings.map((s,i)=>{const inPO=i<ps;const hcp=lgHcps[s.player];return(<tr key={s.player} style={{borderTop:`1px solid ${C.border}`,background:inPO?"rgba(74,170,74,0.04)":"transparent"}}><td style={{padding:"8px 6px",fontWeight:700,color:i===0?C.gold:inPO?C.greenLt:C.muted}}>{i+1}</td><td style={{padding:"8px 4px",fontWeight:600,fontSize:11,color:s.player===me?C.greenLt:C.text,cursor:"pointer"}} onClick={()=>openPlayerProfile(s.player)}>{nick(s.player)}{s.player===me?" (you)":""}</td>{showHcpCol&&<td style={{padding:"8px 4px",textAlign:"center",color:hcp!=null?(hcp<0?C.red:hcp>0?C.greenLt:C.text):C.muted}}>{hcp!=null?(hcp>0?`+${hcp}`:hcp):"—"}</td>}<td style={{padding:"8px 4px",textAlign:"center",fontWeight:700,color:C.gold}}>{s.pts}</td><td style={{padding:"8px 4px",textAlign:"center",color:C.greenLt}}>{s.w}</td><td style={{padding:"8px 4px",textAlign:"center",color:C.red}}>{s.l}</td><td style={{padding:"8px 4px",textAlign:"center",color:C.muted}}>{s.t}</td><td style={{padding:"8px 4px",textAlign:"center",fontWeight:700,color:s.diff<0?C.red:s.diff>0?C.greenLt:C.muted}}>{s.diff===0?"E":s.diff>0?`+${s.diff}`:s.diff}</td><td style={{padding:"8px 4px",textAlign:"center"}}>{s.avg||"—"}</td></tr>);})}</tbody></table></div>{ps>0?<div style={{padding:"8px 12px",background:C.card2,fontSize:10,color:C.muted,borderTop:`1px solid ${C.border}`}}>Top {ps} qualify · Win=2pts, Tie=1pt</div>:<div style={{padding:"8px 12px",background:C.card2,fontSize:10,color:C.muted,borderTop:`1px solid ${C.border}`}}>No playoffs · Win=2pts, Tie=1pt</div>}</div>;})()}
+      {leagueView==="standings"&&(()=>{const lgHcps=curLeague.handicaps||{};const ps=effectivePlayoffSize(curLeague);const auto=curLeague.handicapSource==="auto";const showHcpCol=curLeague.useHandicapScoring||Object.keys(lgHcps).length>0;return <div style={{background:C.card,borderRadius:12,border:`1px solid ${C.border}`,overflow:"hidden"}}><div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",fontSize:11,minWidth:400}}><thead><tr style={{background:C.accent}}><th style={{padding:"8px 6px",textAlign:"left"}}>#</th><th style={{padding:"8px 4px",textAlign:"left"}}>Player</th>{showHcpCol&&<th style={{padding:"8px 4px",textAlign:"center"}}>HDCP</th>}<th style={{padding:"8px 4px",textAlign:"center"}}>Pts</th><th style={{padding:"8px 4px",textAlign:"center"}}>W</th><th style={{padding:"8px 4px",textAlign:"center"}}>L</th><th style={{padding:"8px 4px",textAlign:"center"}}>T</th><th style={{padding:"8px 4px",textAlign:"center"}}>+/-</th><th style={{padding:"8px 4px",textAlign:"center"}}>Avg</th></tr></thead><tbody>{dynStandings.map((s,i)=>{const inPO=i<ps;const hcp=auto?leagueHandicap(curLeague,s.player,rounds):lgHcps[s.player];return(<tr key={s.player} style={{borderTop:`1px solid ${C.border}`,background:inPO?"rgba(74,170,74,0.04)":"transparent"}}><td style={{padding:"8px 6px",fontWeight:700,color:i===0?C.gold:inPO?C.greenLt:C.muted}}>{i+1}</td><td style={{padding:"8px 4px",fontWeight:600,fontSize:11,color:s.player===me?C.greenLt:C.text,cursor:"pointer"}} onClick={()=>openPlayerProfile(s.player)}>{nick(s.player)}{s.player===me?" (you)":""}</td>{showHcpCol&&<td style={{padding:"8px 4px",textAlign:"center",color:hcp!=null?(hcp<0?C.red:hcp>0?C.greenLt:C.text):C.muted}}>{fmtHcp(hcp)}</td>}<td style={{padding:"8px 4px",textAlign:"center",fontWeight:700,color:C.gold}}>{s.pts}</td><td style={{padding:"8px 4px",textAlign:"center",color:C.greenLt}}>{s.w}</td><td style={{padding:"8px 4px",textAlign:"center",color:C.red}}>{s.l}</td><td style={{padding:"8px 4px",textAlign:"center",color:C.muted}}>{s.t}</td><td style={{padding:"8px 4px",textAlign:"center",fontWeight:700,color:s.diff<0?C.red:s.diff>0?C.greenLt:C.muted}}>{s.diff===0?"E":s.diff>0?`+${s.diff}`:s.diff}</td><td style={{padding:"8px 4px",textAlign:"center"}}>{s.avg||"—"}</td></tr>);})}</tbody></table></div>{ps>0?<div style={{padding:"8px 12px",background:C.card2,fontSize:10,color:C.muted,borderTop:`1px solid ${C.border}`}}>Top {ps} qualify · Win=2pts, Tie=1pt</div>:<div style={{padding:"8px 12px",background:C.card2,fontSize:10,color:C.muted,borderTop:`1px solid ${C.border}`}}>No playoffs · Win=2pts, Tie=1pt</div>}</div>;})()}
 
       {/* Schedule */}
-      {leagueView==="schedule"&&<div style={{display:"flex",flexDirection:"column",gap:10}}>{Array.from({length:totalRds},(_,ri)=>{const rd=ri+1;const rm=regMatches.filter(m=>m.round===rd);if(!rm.length)return null;return(<div key={rd}><div style={{fontSize:12,fontWeight:700,color:C.muted,marginBottom:6}}>Round {rd}</div>{rm.map(m=>{const my=m.player1===me||m.player2===me;const p1Score=m.p1Total!=null?(m.status==="complete"||m.player1===me?String(m.p1Total):"🔒"):"";const p2Score=m.p2Total!=null?(m.status==="complete"||m.player2===me?String(m.p2Total):"🔒"):"";return(<div key={m.id} style={{background:my?"rgba(74,170,74,0.06)":C.card,borderRadius:8,padding:"10px 12px",border:`1px solid ${my?C.greenLt:C.border}`,marginBottom:4,display:"flex",justifyContent:"space-between",alignItems:"center",fontSize:12}}><div style={{flex:1}}><div style={{display:"flex",justifyContent:"space-between"}}><span style={{fontWeight:m.winner===m.player1?700:400,color:m.winner===m.player1?C.greenLt:C.text}}>{nick(m.player1)}</span><span style={{fontWeight:700}}>{p1Score}</span></div><div style={{display:"flex",justifyContent:"space-between",marginTop:2}}><span style={{fontWeight:m.winner===m.player2?700:400,color:m.winner===m.player2?C.greenLt:C.text}}>{nick(m.player2)}</span><span style={{fontWeight:700}}>{p2Score}</span></div></div><div style={{textAlign:"right",marginLeft:12,minWidth:70}}><div style={{fontSize:10,color:C.muted}}>{m.course||"TBD"}</div>{m.status==="complete"?<div style={{fontWeight:700,fontSize:11,color:m.winner==="Tie"?C.muted:C.gold,marginTop:2}}>{m.winner==="Tie"?"Tie":nick(m.winner)}</div>:my?<button onClick={()=>playLeagueMatch(m.id)} style={{...btnS(true),padding:"4px 10px",fontSize:10,marginTop:2}}>Play</button>:<div style={{fontSize:10,color:C.muted,marginTop:2}}>Pending</div>}</div></div>);})}</div>);})}</div>}
+      {leagueView==="schedule"&&<div style={{display:"flex",flexDirection:"column",gap:10}}>{Array.from({length:totalRds},(_,ri)=>{const rd=ri+1;const rm=regMatches.filter(m=>m.round===rd);if(!rm.length)return null;return(<div key={rd}><div style={{fontSize:12,fontWeight:700,color:C.muted,marginBottom:6}}>Round {rd}</div>{rm.map(m=>{const my=m.player1===me||m.player2===me;const p1Score=scoreText(m,"p1"),p2Score=scoreText(m,"p2");return(<div key={m.id} style={{background:my?"rgba(74,170,74,0.06)":C.card,borderRadius:8,padding:"10px 12px",border:`1px solid ${my?C.greenLt:C.border}`,marginBottom:4,display:"flex",justifyContent:"space-between",alignItems:"center",fontSize:12}}><div style={{flex:1}}><div style={{display:"flex",justifyContent:"space-between"}}><span style={{fontWeight:m.winner===m.player1?700:400,color:m.winner===m.player1?C.greenLt:C.text}}>{nick(m.player1)}</span><span style={{fontWeight:700}}>{p1Score}</span></div><div style={{display:"flex",justifyContent:"space-between",marginTop:2}}><span style={{fontWeight:m.winner===m.player2?700:400,color:m.winner===m.player2?C.greenLt:C.text}}>{nick(m.player2)}</span><span style={{fontWeight:700}}>{p2Score}</span></div></div><div style={{textAlign:"right",marginLeft:12,minWidth:70}}><div style={{fontSize:10,color:C.muted}}>{m.course||"TBD"}</div>{m.status==="complete"?<div style={{fontWeight:700,fontSize:11,color:m.winner==="Tie"?C.muted:C.gold,marginTop:2}}>{outcome(m)}</div>:my&&iPlayed(m)?<div style={{fontSize:10,color:C.greenLt,marginTop:2}}>✓ Played</div>:my?<button onClick={()=>playLeagueMatch(m.id)} style={{...btnS(true),padding:"4px 10px",fontSize:10,marginTop:2}}>Play</button>:<div style={{fontSize:10,color:C.muted,marginTop:2}}>Pending</div>}</div></div>);})}</div>);})}</div>}
 
       {/* Bracket */}
       {leagueView==="bracket"&&<div style={{display:"flex",flexDirection:"column",gap:10}}>
         {(curLeague.status==="playoffs"||curLeague.status==="complete")&&poMatches.length>0?
-          poMatches.sort((a,b)=>{const o={QF:0,SF:1,F:2};return(o[a.roundType]||0)-(o[b.roundType]||0);}).map(m=>{const my=m.player1===me||m.player2===me;const isF=m.roundType==="F";const p1Score=m.p1Total!=null?(m.status==="complete"||m.player1===me?m.p1Total:"🔒"):"";const p2Score=m.p2Total!=null?(m.status==="complete"||m.player2===me?m.p2Total:"🔒"):"";return(<div key={m.id} style={{background:isF?"linear-gradient(135deg,#2a1a00,#1a0f00)":C.card,borderRadius:8,padding:12,border:`1px solid ${isF?"#d4b84a":C.border}`}}><div style={{fontSize:10,color:isF?C.gold:C.muted,marginBottom:4,fontWeight:600}}>{m.roundType==="QF"?"Quarterfinal":m.roundType==="SF"?"Semifinal":"🏆 Championship"}{m.course?` · ${m.course}`:""}</div>{m.player1&&<div style={{display:"flex",justifyContent:"space-between"}}><span style={{fontWeight:m.winner===m.player1?700:400,color:m.winner===m.player1?C.greenLt:C.text}}>{nick(m.player1)}</span><span style={{fontWeight:700}}>{p1Score}</span></div>}{m.player2&&<div style={{display:"flex",justifyContent:"space-between",marginTop:2}}><span style={{fontWeight:m.winner===m.player2?700:400,color:m.winner===m.player2?C.greenLt:C.text}}>{nick(m.player2)}</span><span style={{fontWeight:700}}>{p2Score}</span></div>}{m.status==="complete"&&m.winner&&<div style={{textAlign:"right",fontSize:10,color:C.gold,marginTop:4}}>Winner: {nick(m.winner)}</div>}{m.status!=="complete"&&my&&m.player1&&m.player2&&<button onClick={()=>playLeagueMatch(m.id)} style={{...btnS(true),width:"100%",padding:10,marginTop:8,fontSize:12}}>⛳ Play</button>}{m.status!=="complete"&&(!m.player1||!m.player2)&&<div style={{textAlign:"center",fontSize:11,color:C.muted,marginTop:4}}>Awaiting results...</div>}</div>);})
+          poMatches.sort((a,b)=>{const o={QF:0,SF:1,F:2};return(o[a.roundType]||0)-(o[b.roundType]||0);}).map(m=>{const my=m.player1===me||m.player2===me;const isF=m.roundType==="F";const p1Score=scoreText(m,"p1"),p2Score=scoreText(m,"p2");return(<div key={m.id} style={{background:isF?"linear-gradient(135deg,#2a1a00,#1a0f00)":C.card,borderRadius:8,padding:12,border:`1px solid ${isF?"#d4b84a":C.border}`}}><div style={{fontSize:10,color:isF?C.gold:C.muted,marginBottom:4,fontWeight:600}}>{m.roundType==="QF"?"Quarterfinal":m.roundType==="SF"?"Semifinal":"🏆 Championship"}{m.course?` · ${m.course}`:""}</div>{m.player1&&<div style={{display:"flex",justifyContent:"space-between"}}><span style={{fontWeight:m.winner===m.player1?700:400,color:m.winner===m.player1?C.greenLt:C.text}}>{nick(m.player1)}</span><span style={{fontWeight:700}}>{p1Score}</span></div>}{m.player2&&<div style={{display:"flex",justifyContent:"space-between",marginTop:2}}><span style={{fontWeight:m.winner===m.player2?700:400,color:m.winner===m.player2?C.greenLt:C.text}}>{nick(m.player2)}</span><span style={{fontWeight:700}}>{p2Score}</span></div>}{m.status==="complete"&&m.winner==="Tie"&&<div style={{marginTop:8,padding:10,borderRadius:8,background:"rgba(212,184,74,0.08)",border:`1px solid ${C.gold}`,fontSize:11,textAlign:"center"}}><strong style={{color:C.gold}}>Tied! Sudden death decides it.</strong><div style={{color:C.muted,marginTop:4}}>Play one hole at a time on the board until someone wins a hole{my||curLeague.creator===me?", then tap the winner:":"."}</div>{(my||curLeague.creator===me)&&<div style={{display:"flex",gap:6,marginTop:8}}>{[m.player1,m.player2].map(p=><button key={p} onClick={()=>settleTie(m.id,p)} style={{...btnS(true),flex:1,padding:"8px 6px",fontSize:12}}>{nick(p)}</button>)}</div>}</div>}{m.status==="complete"&&m.winner&&m.winner!=="Tie"&&<div style={{textAlign:"right",fontSize:10,color:C.gold,marginTop:4}}>Winner: {outcome(m)}</div>}{m.status!=="complete"&&my&&iPlayed(m)&&<div style={{textAlign:"center",fontSize:11,color:C.greenLt,marginTop:8}}>✓ Played — waiting for opponent</div>}{m.status!=="complete"&&my&&!iPlayed(m)&&m.player1&&m.player2&&<button onClick={()=>playLeagueMatch(m.id)} style={{...btnS(true),width:"100%",padding:10,marginTop:8,fontSize:12}}>⛳ Play</button>}{m.status!=="complete"&&(!m.player1||!m.player2)&&<div style={{textAlign:"center",fontSize:11,color:C.muted,marginTop:4}}>Awaiting results...</div>}</div>);})
         :<div style={{textAlign:"center",padding:30,color:C.muted}}><div style={{fontSize:14}}>🏆</div><div style={{marginTop:8}}>Bracket unlocks after regular season</div><div style={{fontSize:11,marginTop:4}}>{done}/{regMatches.length} matches complete</div></div>}
       </div>}
     </div>);
@@ -510,8 +473,8 @@ export default function LeagueTab({
   // ─── MAIN RENDER ──────────────────────────────────────
   return (<div style={{display:"flex",flexDirection:"column",gap:14}}>
     <div style={{display:"flex",gap:8,alignItems:"center",marginBottom:4}}>
-      <select value={selectedLeague||"s1"} onChange={e=>{setSelectedLeague(e.target.value);setShowCreate(false);setShowJoinCode(false);}} style={{flex:1,padding:"8px 12px",borderRadius:8,border:`1px solid ${C.border}`,background:C.card2,color:C.text,fontSize:13,fontWeight:600,outline:"none"}}>
-        <option value="s1">🏆 Season 1{s1FinalComplete?" — Champ: "+s1Champion:""}</option>
+      <select value={curLeague?.id||"s1"} onChange={e=>{setSelectedLeague(e.target.value);setShowManage(false);setManageDeadline(null);setHcpDrafts({});setNickDrafts({});setForfeitTarget(null);setShowCreate(false);setShowJoinCode(false);}} style={{flex:1,minWidth:0,padding:"8px 12px",borderRadius:8,border:`1px solid ${C.border}`,background:C.card2,color:C.text,fontSize:13,fontWeight:600,outline:"none"}}>
+        <option value="s1">🏆 Season 1 — Champ: {s1Champion}</option>
         {myLeagues.map(lg=>(<option key={lg.id} value={lg.id}>{lg.status==="complete"?"🏆":"⚡"} {lg.name} ({lg.players?.length||0}p)</option>))}
       </select>
       <button onClick={()=>{setShowCreate(c=>!c);setShowJoinCode(false);}} style={{...btnS(true),padding:"8px 12px",fontSize:11,whiteSpace:"nowrap"}}>+ New</button>
@@ -599,6 +562,8 @@ export default function LeagueTab({
       <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12}}><div style={{fontWeight:700,fontSize:15}}>Join a League</div><button onClick={()=>setShowJoinCode(false)} style={{background:"transparent",border:"none",color:C.muted,cursor:"pointer",fontSize:16}}>✕</button></div>
       <div style={{display:"flex",gap:8}}><input value={joinCode} onChange={e=>setJoinCode(e.target.value.toUpperCase())} placeholder="Enter code..." maxLength={6} style={{...inputS,flex:1,letterSpacing:4,textAlign:"center",fontSize:18,fontWeight:700}}/><button onClick={async()=>{if(!joinCode.trim())return;await joinLeagueByCode(joinCode.trim());setJoinCode("");setShowJoinCode(false);}} style={{...btnS(true),padding:"8px 16px",fontSize:13}}>Join</button></div>
     </div>}
-    {isSeason1?<Season1View/>:curLeague?(curLeague.status==="lobby"?<Lobby/>:<Active/>):<div style={{textAlign:"center",padding:30,color:C.muted}}>No league selected. Create or join one above.</div>}
+    {/* Called, not rendered as components: they're redefined every render, so React
+        would remount them and inputs would lose focus mid-typing. */}
+    {isSeason1?Season1View():curLeague.status==="lobby"?Lobby():Active()}
   </div>);
 }

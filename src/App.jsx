@@ -3,18 +3,18 @@ import { db, auth } from "./firebase.js";
 import { onAuthStateChanged, signOut, getRedirectResult } from "firebase/auth";
 import {
   collection, addDoc, deleteDoc, doc, onSnapshot, setDoc,
-  query, orderBy, updateDoc, where, getDocs, getDoc, arrayUnion, arrayRemove
+  query, orderBy, updateDoc, where, getDocs, getDoc, arrayUnion, arrayRemove, runTransaction, writeBatch
 } from "firebase/firestore";
 
 // ─── DATA IMPORTS ───────────────────────────────────────
 import { COURSES } from "./data/courses.js";
-import { PGA_2026, getPGACourse } from "./data/pga2026.js";
+import { PGA_EVENTS, getPGACourse, getNextPGA } from "./data/pga2027.js";
 
 // ─── UTILITY IMPORTS ────────────────────────────────────
-import { calcPar, fmtRange, fmtR, calcHandicap, countHIO, RelPar, genLiveCode, isRoundSealed, computeCourseRecords, computeAchievements, isLeagueRound, isRoundHiddenForDisplay, championshipFingerprints, roundHoleCount } from "./utils/helpers.jsx";
+import { calcPar, fmtRange, fmtR, calcHandicap, countHIO, RelPar, genLiveCode, isRoundSealed, computeCourseRecords, computeAchievements, isLeagueRound, isRoundHiddenForDisplay, championshipFingerprints, roundHoleCount, isCompleteRound, leagueHandicap, todayStr, cleanName, fmtHcp } from "./utils/helpers.jsx";
 import { generateCourse } from "./utils/generate.js";
 import { C, btnS, inputS, smallInput } from "./utils/theme.js";
-import { generateRRSchedule, LEAGUE_FORMATS, buildPlayoffMatches, MIN_LEAGUE_PLAYERS, MAX_LEAGUE_PLAYERS, PLAYOFF_SIZE_OPTIONS, effectivePlayoffSize, nextPlayoffSlot } from "./data/league.js";
+import { generateRRSchedule, LEAGUE_FORMATS, MIN_LEAGUE_PLAYERS, MAX_LEAGUE_PLAYERS, effectivePlayoffSize, nextPlayoffSlot, leagueProgress, matchResult, matchStarted, matchDeadline, headToHead } from "./data/league.js";
 
 // ─── COMPONENT IMPORTS ──────────────────────────────────
 import HomeTab from "./components/HomeTab.jsx";
@@ -26,6 +26,14 @@ import AuthScreen from "./components/AuthScreen.jsx";
 import PlayTab from "./components/PlayTab.jsx";
 import LeaderboardTab from "./components/LeaderboardTab.jsx";
 import StatsTab from "./components/StatsTab.jsx";
+
+const DAY_MS=86_400_000;
+// One key per round, made when it's set up. Saved docs are named after it, so
+// tapping Save twice (or retrying after a dropped connection) can't duplicate.
+const newRoundKey=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,8);
+const roundDocId=(key,p)=>`${key}_${encodeURIComponent(p)}`;
+const emptyHole=()=>({shots:[],total:0,onGreen:false,putts:0,done:false,score:null,holeOut:false});
+const sum=a=>a.reduce((t,v)=>t+(v||0),0);
 
 // ─── MAIN APP ───────────────────────────────────────────
 export default function App(){
@@ -61,6 +69,13 @@ export default function App(){
   const[holeCount,setHoleCount]=useState(18);const[nineType,setNineType]=useState("front");
   // Draft prompt: shown at app load if a previous round was abandoned mid-play.
   const[draftPrompt,setDraftPrompt]=useState(null);
+  const[roundKey,setRoundKey]=useState(newRoundKey);
+  const[saving,setSaving]=useState(false);const savingRef=useRef(false);
+  // Which collections have delivered their first snapshot.
+  const[got,setGot]=useState({});const dataReady=!!(got.rounds&&got.leagues&&got.leagueMatches);
+  const[newPlayer,setNewPlayer]=useState("");
+  // Room code from a shared ?live=CODE link, joined once we know who you are.
+  const[linkCode,setLinkCode]=useState(()=>{try{return new URLSearchParams(window.location.search).get("live");}catch(e){return null;}});
 
   // ─── LEAGUE STATE ─────────────────────────────────────
   const[leagues,setLeagues]=useState([]);
@@ -85,6 +100,13 @@ export default function App(){
   const isLive=!!liveId&&!!liveData;
   const isKeeperHost=isLive&&liveScoreMode==="keeper"&&liveData?.host===me;
   const isSpectator=isLive&&liveScoreMode==="keeper"&&liveData?.host!==me;
+  // Whose cards this phone is responsible for, and the holes being played.
+  const scorers=isSpectator?[]:isLive&&liveScoreMode==="self"?[me]:roundPlayers;
+  const firstHole=holeCount===9&&nineType==="back"?9:0;const lastHole=firstHole+holeCount-1;
+  const cardOf=p=>Array.from({length:holeCount},(_,i)=>allScores[p]?.[firstHole+i]??null);
+  const anyScore=p=>cardOf(p).some(v=>v!=null);
+  const missingHoles=p=>cardOf(p).map((v,i)=>v==null?firstHole+i:null).filter(v=>v!=null);
+  const hasProgress=!!selCourse&&(!!liveId||Object.values(allScores).some(sc=>sc?.some(v=>v!=null))||Object.values(holeState).some(h=>h?.shots?.length));
 
   // ─── AUTH STATE ────────────────────────────────────────
   // Auth is temporarily disabled — the app reads `me` from localStorage
@@ -108,152 +130,145 @@ export default function App(){
 
   // ─── FIREBASE LISTENERS ────────────────────────────────
   useEffect(()=>{const u=[];
-    u.push(onSnapshot(collection(db,"players"),s=>{setPlayers(s.docs.map(d=>({id:d.id,...d.data()})));}));
-    u.push(onSnapshot(query(collection(db,"rounds"),orderBy("createdAt","desc")),s=>{setRounds(s.docs.map(d=>({id:d.id,...d.data()})));}));
-    u.push(onSnapshot(collection(db,"customCourses"),s=>{setCustomCourses(s.docs.map(d=>({id:d.id,...d.data(),generated:true})));}));
-    u.push(onSnapshot(collection(db,"pgaTourneys"),s=>{setTEntries(s.docs.map(d=>({id:d.id,...d.data()})));}));
-    u.push(onSnapshot(collection(db,"leagues"),s=>{setLeagues(s.docs.map(d=>({id:d.id,...d.data()})));}));
-    u.push(onSnapshot(collection(db,"leagueMatches"),s=>{setLeagueMatches(s.docs.map(d=>({id:d.id,...d.data()})));}));
-    setLoaded(true);return()=>u.forEach(x=>x());
+    const listen=(name,q,set,map)=>u.push(onSnapshot(q,s=>{set(map?map(s):s.docs.map(d=>({id:d.id,...d.data()})));setGot(g=>g[name]?g:{...g,[name]:true});},e=>console.error("Listener failed: "+name,e)));
+    // Two docs with the same name are the same person: keep the oldest.
+    listen("players",collection(db,"players"),setPlayers,s=>{const seen=new Set();return s.docs.map(d=>({id:d.id,...d.data()})).filter(p=>p.name).sort((a,b)=>(a.createdAt||0)-(b.createdAt||0)).filter(p=>{const k=p.name.trim().toLowerCase();if(seen.has(k))return false;seen.add(k);return true;});});
+    listen("rounds",query(collection(db,"rounds"),orderBy("createdAt","desc")),setRounds);
+    listen("customCourses",collection(db,"customCourses"),setCustomCourses,s=>s.docs.map(d=>({id:d.id,...d.data(),generated:true})));
+    listen("pgaTourneys",collection(db,"pgaTourneys"),setTEntries);
+    listen("leagues",collection(db,"leagues"),setLeagues);
+    listen("leagueMatches",collection(db,"leagueMatches"),setLeagueMatches);
+    const t=setTimeout(()=>setLoaded(true),8000);// never strand anyone on the splash
+    return()=>{clearTimeout(t);u.forEach(x=>x());};
   },[]);
+  useEffect(()=>{if(got.players)setLoaded(true);},[got.players]);
 
   // Notifications: only subscribe to mine. Re-runs when `me` changes so a
   // mid-session player switch picks up the right inbox.
   useEffect(()=>{
     if(!me){setNotifications([]);return;}
-    const unsub=onSnapshot(query(collection(db,"notifications"),where("recipient","==",me),orderBy("createdAt","desc")),s=>{
-      setNotifications(s.docs.map(d=>({id:d.id,...d.data()})));
-    });
+    const unsub=onSnapshot(query(collection(db,"notifications"),where("recipient","==",me)),s=>{
+      // Sorted here: ordering in the query would need a composite index.
+      setNotifications(s.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>(b.createdAt||0)-(a.createdAt||0)));
+    },e=>console.error("Listener failed: notifications",e));
     return ()=>unsub();
   },[me]);
 
-  // ─── ROUND DRAFTS (Firestore, cross-device) ─────────────
-  // Persists in-progress round state to drafts/{uid} so closing the tab /
-  // walking away / switching devices doesn't lose data. Saves on score/hole
-  // changes with a 3-second debounce so we don't hammer Firestore. Restores
-  // via prompt at app load. Cross-device works because we key on
-  // authUser.uid — sign in on a different phone, same draft.
-  //
-  // For multi-player rounds (two players sharing one device): use Live
-  // Rounds instead — they're already synced across devices via the
-  // liveRounds collection. Drafts here are single-user only.
-  const draftRef = authUser ? doc(db, "drafts", authUser.uid) : null;
-  // On app load (after auth resolves), check for a draft and prompt.
-  useEffect(() => {
-    if (!authReady || !authUser) return;
-    (async () => {
-      try {
-        const snap = await getDoc(doc(db, "drafts", authUser.uid));
-        if (!snap.exists()) return;
-        const d = snap.data();
-        // Stale drafts (>3 days) auto-clean.
-        if (!d || !d.selCourse || (Date.now() - (d.savedAt || 0)) > 3 * 86_400_000) {
-          try { await deleteDoc(doc(db, "drafts", authUser.uid)); } catch (e) {}
-          return;
-        }
-        // Don't prompt if we're already mid-round.
-        if (playMode === "holes" || playMode === "review") return;
-        setDraftPrompt(d);
-      } catch (e) { /* best effort */ }
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authReady, authUser]);
-  // Debounced auto-save during play.
-  useEffect(() => {
-    if (!draftRef || !selCourse || playMode !== "holes") return;
-    const t = setTimeout(async () => {
-      try {
-        await setDoc(draftRef, {
-          savedAt: Date.now(),
-          selCourse, roundPlayers, allScores, allShotLogs, savedHoleStates,
-          curHole, holeCount, nineType, playMode, hideScores, useHdcp, hdcps,
-          activeTourney: activeTourney || null,
-          activeLeagueMatch: activeLeagueMatch || null,
-        });
-      } catch (e) { /* offline / network — try again next change */ }
-    }, 3000);
-    return () => clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selCourse, roundPlayers, allScores, allShotLogs, savedHoleStates, curHole, playMode]);
-  function resumeDraft() {
-    if (!draftPrompt) return;
-    const d = draftPrompt;
-    setSelCourse(d.selCourse); setRoundPlayers(d.roundPlayers || []);
-    setAllScores(d.allScores || {}); setAllShotLogs(d.allShotLogs || {});
-    setSavedHoleStates(d.savedHoleStates || {});
-    setCurHole(d.curHole || 0); setHoleCount(d.holeCount || 18); setNineType(d.nineType || "front");
-    setHideScores(!!d.hideScores); setUseHdcp(!!d.useHdcp); setHdcps(d.hdcps || {});
-    setActiveTourney(d.activeTourney || null); setActiveLeagueMatch(d.activeLeagueMatch || null);
-    setPlayMode("holes");
-    setDraftPrompt(null);
-    setTab("play");
-  }
-  async function discardDraft() {
-    if (draftRef) try { await deleteDoc(draftRef); } catch (e) {}
-    setDraftPrompt(null);
-  }
-  // Clear the draft once a round is saved or abandoned.
-  async function clearDraft() { if (draftRef) try { await deleteDoc(draftRef); } catch (e) {} }
-
-  // Deadline checker. Runs once on app load (after data loads) for any
-  // league I'm the creator of that has weeklyDeadlineDays set. Browser-side
-  // because we don't have Cloud Functions; runs from the creator's session
-  // so it self-throttles to "whoever opens the app." Idempotent — won't
-  // forfeit a match twice.
+  // ─── ROUND DRAFTS (this phone, per player) ──────────────
+  // The round in progress is mirrored to localStorage on every change, so a
+  // refresh, a dead battery or switching player never loses it. Offered back
+  // on the next load; dropped once saved, abandoned or 3 days old.
+  const draftKey=me?`sg-draft-${me}`:null;
+  function clearDraft(){try{if(draftKey)localStorage.removeItem(draftKey);}catch(e){}}
   useEffect(()=>{
-    if(!loaded||!me||!leagues.length||!leagueMatches.length)return;
+    if(!draftKey||!dataReady)return;
+    try{
+      const d=JSON.parse(localStorage.getItem(draftKey)||"null");
+      if(!d)return;
+      const owed=(d.liveId&&d.liveScoreMode==="self"?[me]:Object.keys(d.allScores||{})).filter(p=>d.allScores?.[p]?.some(v=>v!=null));
+      const saved=owed.length>0&&owed.every(p=>rounds.some(x=>x.id===roundDocId(d.roundKey,p)));
+      if(!d.selCourse||saved||Date.now()-(d.savedAt||0)>3*DAY_MS){clearDraft();return;}
+      if(hasProgress)return;
+      // Was only watching: pointless to go back once that room has closed.
+      if(d.watching){const key=draftKey;getDoc(doc(db,"liveRounds",d.liveId)).then(x=>{if(x.exists()&&x.data().status!=="finished")setDraftPrompt(d);else localStorage.removeItem(key);}).catch(()=>{});}
+      else setDraftPrompt(d);
+    }catch(e){clearDraft();}
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  },[draftKey,dataReady]);
+  useEffect(()=>{
+    if(!draftKey||!dataReady||draftPrompt||!selCourse||savingRef.current)return;
+    if(playMode==="setup"&&!hasProgress)return;
+    try{localStorage.setItem(draftKey,JSON.stringify({savedAt:Date.now(),roundKey,selCourse,roundPlayers,allScores,allShotLogs,savedHoleStates,holeState,curHole,curPlayerIdx,holeCount,nineType,nine,playMode,hideScores,useHdcp,hdcps,quickPutts,activeTourney,activeLeagueMatch,liveId,liveScoreMode,watching:isSpectator}));}catch(e){}
+  },[draftKey,dataReady,draftPrompt,roundKey,selCourse,roundPlayers,allScores,allShotLogs,savedHoleStates,holeState,curHole,curPlayerIdx,holeCount,nineType,nine,playMode,hideScores,useHdcp,hdcps,quickPutts,activeTourney,activeLeagueMatch,liveId,liveScoreMode,hasProgress,isSpectator]);
+  function resumeDraft(){
+    const d=draftPrompt;if(!d)return;
+    setRoundKey(d.roundKey||newRoundKey());setSelCourse(d.selCourse);setRoundPlayers(d.roundPlayers||[]);
+    setAllScores(d.allScores||{});setAllShotLogs(d.allShotLogs||{});setSavedHoleStates(d.savedHoleStates||{});setHoleState(d.holeState||{});
+    setCurHole(d.curHole||0);setCurPlayerIdx(d.curPlayerIdx||0);setHoleCount(d.holeCount||18);setNineType(d.nineType||"front");setNine(d.nine||0);
+    setHideScores(!!d.hideScores);setUseHdcp(!!d.useHdcp);setHdcps(d.hdcps||{});setQuickPutts(d.quickPutts||{});
+    setActiveTourney(d.activeTourney||null);setActiveLeagueMatch(d.activeLeagueMatch||null);
+    setLiveScoreMode(d.liveScoreMode||"keeper");setLiveId(d.liveId||null);
+    setPlayMode(d.playMode||"setup");setDraftPrompt(null);setTab("play");
+  }
+  function discardDraft(){if(!confirm("Discard this round? Its scores will be gone for good."))return;clearDraft();setDraftPrompt(null);}
+
+  // Deadline checker. There's no server, so any member's phone does it when the
+  // app loads. The transaction re-reads the match, so two phones (or a score
+  // coming in at the same moment) can't both act on it.
+  useEffect(()=>{
+    if(!dataReady||!me)return;
     let cancelled=false;
     (async()=>{
-      const myCreatorLeagues=leagues.filter(l=>l.creator===me&&l.status==="active"&&l.weeklyDeadlineDays&&l.startedAt);
-      for(const lg of myCreatorLeagues){
+      for(const lg of leagues.filter(l=>l.status==="active"&&l.players?.includes(me)))for(const m of leagueMatches.filter(x=>x.leagueId===lg.id&&x.status!=="complete")){
         if(cancelled)return;
-        const dayMs=86_400_000;
-        const deadlineWindowMs=lg.weeklyDeadlineDays*dayMs;
-        // Skip catchUp matches — their synthetic round numbers sit past
-        // totalRounds and would compute deadlines in the past, so the
-        // checker would forfeit them the moment they're created. Catch-ups
-        // either follow the explicit per-match deadlineOverride or have no
-        // deadline at all.
-        const matches=leagueMatches.filter(m=>m.leagueId===lg.id&&m.roundType==="regular"&&m.status!=="complete"&&!m.catchUp);
-        for(const m of matches){
-          if(cancelled)return;
-          const weekStart=lg.startedAt+(m.round-1)*7*dayMs;
-          const baseDeadline=weekStart+deadlineWindowMs;
-          // Per-match override (creator-granted extension) wins over the
-          // weekly default.
-          const deadline=m.deadlineOverride||baseDeadline;
-          if(Date.now()<=deadline)continue;
-          // Past deadline: auto-forfeit. If only one player submitted their
-          // total, they win by walkover. If neither submitted, it's a double
-          // forfeit — both lose (winner=null, doubleForfeit flag).
-          const updates={status:"complete",resultsSeenBy:[],forfeit:true,margin:0};
-          if(m.p1Total!=null&&m.p2Total==null){updates.winner=m.player1;}
-          else if(m.p2Total!=null&&m.p1Total==null){updates.winner=m.player2;}
-          else{updates.winner=null;updates.doubleForfeit=true;}
-          try{
-            await updateDoc(doc(db,"leagueMatches",m.id),updates);
-            await Promise.all([m.player1,m.player2].filter(Boolean).map(p =>
-              writeNotification(p, "match_forfeited", { matchId: m.id, leagueId: lg.id, leagueName: lg.name, winner: updates.winner, manual: false })
-            ));
-            // Bracket advancement + season completion don't happen on their
-            // own when an auto-forfeit completes the last regular match or a
-            // playoff match — surface them here.
-            if(updates.winner&&updates.winner!=="Tie"&&(m.roundType==="QF"||m.roundType==="SF")){
-              const ps=effectivePlayoffSize(lg);
-              const slot=nextPlayoffSlot(m,ps);
-              if(slot){
-                const next=leagueMatches.find(x=>x.leagueId===lg.id&&x.roundType===slot.roundType&&x.matchNum===slot.matchNum);
-                if(next&&!next[slot.slot]){try{await updateDoc(doc(db,"leagueMatches",next.id),{[slot.slot]:updates.winner});}catch(e){}}
-              }
-            }
-            try{await checkLeagueProgress(lg.id);}catch(e){}
-          }catch(e){/* best effort; another session may have raced ahead */}
-        }
+        const late=(l,x)=>{const d=matchDeadline(l,x);return d!=null&&Date.now()>d;};
+        if(!late(lg,m))continue;
+        try{
+          const winner=await runTransaction(db,async tx=>{
+            const ref=doc(db,"leagueMatches",m.id);
+            const ls=await tx.get(doc(db,"leagues",lg.id)),ms=await tx.get(ref);
+            const cur=ms.data();
+            if(!ls.exists()||!cur||cur.status==="complete"||!late(ls.data(),cur))return undefined;
+            // One card in → they win. None → both take a loss.
+            const w=cur.p1Total!=null?cur.player1:cur.p2Total!=null?cur.player2:null;
+            tx.update(ref,{status:"complete",resultsSeenBy:[],forfeit:true,margin:0,winner:w,doubleForfeit:!w});
+            return w;
+          });
+          if(winner!==undefined)await Promise.all([m.player1,m.player2].filter(Boolean).map(p=>writeNotification(p,"match_forfeited",{matchId:m.id,leagueId:lg.id,leagueName:lg.name,winner,manual:false})));
+        }catch(e){/* offline — next load retries */}
       }
     })();
-    return ()=>{cancelled=true;};
+    return()=>{cancelled=true;};
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  },[loaded,me,leagues.length,leagueMatches.length]);
+  },[dataReady,me,leagues,leagueMatches]);
+
+  // League progression. leagueProgress() works out what a league needs next
+  // (build the bracket, fill the next round, crown the champion); this writes it
+  // from whichever member's phone gets there first. It's the only place that
+  // advances a season — saves, forfeits, edits and resets just change the match.
+  const progressBusy=useRef(false);const[progressTick,setProgressTick]=useState(0);
+  useEffect(()=>{
+    if(!dataReady||!me||progressBusy.current)return;
+    const lg=leagues.find(l=>l.players?.includes(me)&&leagueProgress(l,leagueMatches.filter(m=>m.leagueId===l.id)));
+    if(!lg)return;
+    progressBusy.current=true;
+    advanceLeague(lg).catch(e=>{console.error(e);return false;}).then(did=>{progressBusy.current=false;if(did)setProgressTick(t=>t+1);});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  },[dataReady,me,leagues,leagueMatches,progressTick]);
+  async function advanceLeague(lg){
+    const ids=(await getDocs(query(collection(db,"leagueMatches"),where("leagueId","==",lg.id)))).docs.map(d=>d.id);
+    const step=await runTransaction(db,async tx=>{
+      const lref=doc(db,"leagues",lg.id);const ls=await tx.get(lref);if(!ls.exists())return null;
+      const ms=(await Promise.all(ids.map(id=>tx.get(doc(db,"leagueMatches",id))))).filter(d=>d.exists()).map(d=>({id:d.id,...d.data()}));
+      const next=leagueProgress({id:lg.id,...ls.data()},ms);if(!next)return null;
+      next.create.forEach(({id,...m})=>tx.set(doc(db,"leagueMatches",id),{...m,createdAt:Date.now()}));
+      next.slots.forEach(x=>tx.update(doc(db,"leagueMatches",x.id),x.patch));
+      if(next.status)tx.update(lref,{status:next.status,...(next.champion?{champion:next.champion}:{})});
+      return next;
+    });
+    if(!step)return false;
+    const tell=(type,extra)=>Promise.all((lg.players||[]).map(p=>writeNotification(p,type,{leagueId:lg.id,leagueName:lg.name,...extra})));
+    if(step.create.length)await tell("playoffs_created");
+    if(step.status==="complete")await tell("season_complete",{champion:step.champion});
+    return true;
+  }
+
+  // Open the League tab on the league you're actually playing in.
+  const pickedFor=useRef(null);
+  useEffect(()=>{
+    if(!dataReady||!me||pickedFor.current===me)return;pickedFor.current=me;
+    const rank={playoffs:0,active:0,lobby:1};
+    const mine=leagues.filter(l=>l.players?.includes(me)&&rank[l.status]!=null).sort((a,b)=>rank[a.status]-rank[b.status]||(b.createdAt||0)-(a.createdAt||0));
+    setSelectedLeague(mine[0]?.id||"s1");
+  },[dataReady,me,leagues]);
+
+  // Shared live-round link.
+  useEffect(()=>{
+    if(!linkCode||!me||!dataReady||draftPrompt||(liveId&&!liveData))return;
+    setLinkCode(null);try{window.history.replaceState(null,"",window.location.pathname);}catch(e){}
+    joinLive(linkCode);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  },[linkCode,me,dataReady,draftPrompt,liveId,liveData]);
 
   useEffect(()=>{
     if(!liveId){setLiveData(null);return;}
@@ -313,11 +328,21 @@ export default function App(){
   },[loaded,me]);
 
   // ─── DB HELPERS ────────────────────────────────────────
-  async function addPlayerToDB(name){const n=name.trim();if(!n||players.some(p=>p.name===n))return;await addDoc(collection(db,"players"),{name:n,createdAt:Date.now()});}
-  async function saveRoundToDB(rd){await addDoc(collection(db,"rounds"),{...rd,createdAt:Date.now()});}
+  async function pickNewPlayer(){
+    const n=cleanName(newPlayer);if(!n)return;
+    const have=players.find(p=>p.name.toLowerCase()===n.toLowerCase());
+    if(!have)try{await addDoc(collection(db,"players"),{name:n,createdAt:Date.now()});}catch(e){alert("Couldn't add you: "+e.message);return;}
+    setNewPlayer("");setMe(have?have.name:n);
+  }
   async function deleteRoundFromDB(id){await deleteDoc(doc(db,"rounds",id));}
   async function saveCoursetoDB(course){return(await addDoc(collection(db,"customCourses"),{name:course.name,level:course.level,holes:course.holes,tournament:course.tournament||"",createdAt:Date.now(),createdBy:me||""})).id;}
-  async function deleteCourseFromDB(id){await deleteDoc(doc(db,"customCourses",id));}
+  async function deleteCourseFromDB(id){
+    const c=customCourses.find(x=>x.id===id);if(!c)return;
+    const live=leagues.filter(l=>l.status!=="complete");
+    if(leagueMatches.some(m=>m.course===c.name&&m.status!=="complete"&&live.some(l=>l.id===m.leagueId))||live.some(l=>l.championshipCourse===c.name||(l.status==="lobby"&&(l.coursesByRound||[]).includes(c.name)))){alert(`${c.name} is being used in a league right now, so it can't be removed yet.`);return;}
+    if(!confirm(`Remove ${c.name} for everyone? Rounds already played there are kept.`))return;
+    await deleteDoc(doc(db,"customCourses",id));
+  }
   // ─── NOTIFICATIONS ─────────────────────────────────────
   async function writeNotification(recipient, type, payload) {
     if (!recipient) return;
@@ -340,22 +365,32 @@ export default function App(){
   }
 
   // ─── LIVE ROUND FUNCTIONS ──────────────────────────────
+  const goingLive=useRef(false);
   async function goLive(){
-    if(!selCourse||!me)return;
+    if(!selCourse||!me||liveId||goingLive.current)return;
+    goingLive.current=true;
+    try{
+    if(activeLeagueMatch&&!(await claimMatch()))return;
     const code=genLiveCode();
     const playersArr=[me,...roundPlayers.filter(p=>p!==me)];
     const scoresObj={};const hioObj={};
     playersArr.forEach(p=>{scoresObj[p]=allScores[p]||Array(18).fill(null);hioObj[p]=0;});
-    const ref=await addDoc(collection(db,"liveRounds"),{code,host:me,courseData:{name:selCourse.name,level:selCourse.level,holes:selCourse.holes,tournament:selCourse.tournament||""},players:playersArr,status:"playing",scores:scoresObj,holeInOnes:hioObj,hideScores,useHdcp,hdcps,activeTourney:activeTourney||null,activeLeagueMatch:activeLeagueMatch||null,scoreMode:liveScoreMode,createdAt:Date.now(),lastActivity:Date.now()});
-    setLiveId(ref.id);
+    const ref=await addDoc(collection(db,"liveRounds"),{code,host:me,courseData:{name:selCourse.name,level:selCourse.level,holes:selCourse.holes,tournament:selCourse.tournament||"",par3:!!selCourse.par3},holeCount,nineType,players:playersArr,status:"playing",scores:scoresObj,holeInOnes:hioObj,hideScores,useHdcp,hdcps,activeTourney:activeTourney||null,activeLeagueMatch:activeLeagueMatch||null,scoreMode:liveScoreMode,createdAt:Date.now(),lastActivity:Date.now()});
+    setRoundPlayers(playersArr);setLiveId(ref.id);
+    }catch(e){alert("Couldn't go live: "+e.message);}finally{goingLive.current=false;}
   }
-  async function joinLive(){
-    const code=joinInput.trim().toUpperCase();if(!code)return;
+  async function joinLive(fromLink){
+    const code=(typeof fromLink==="string"?fromLink:joinInput).trim().toUpperCase();if(!code)return;
+    if(liveData?.code===code){setTab("play");return;}
     try{
       const q2=query(collection(db,"liveRounds"),where("code","==",code));const snap=await getDocs(q2);
       if(snap.empty){alert("No round found with code: "+code);return;}
-      const d=snap.docs[0];const data=d.data();
-      if(data.status==="finished"){alert("That round is already finished!");return;}
+      // Codes get reused over time: take the newest room that's still open.
+      const d=snap.docs.filter(x=>x.data().status!=="finished").sort((a,b)=>(b.data().createdAt||0)-(a.data().createdAt||0))[0];
+      if(!d){alert("That round is already finished!");return;}
+      if((d.data().saved||[]).includes(me)){alert("You already saved your card for that round.");return;}
+      if(!confirmLeaveRound())return;
+      const data=d.data();
       const pls=[...data.players];if(!pls.includes(me))pls.push(me);
       const scores={...data.scores};if(!scores[me])scores[me]=Array(18).fill(null);
       const hio={...data.holeInOnes};if(hio[me]===undefined)hio[me]=0;
@@ -366,16 +401,16 @@ export default function App(){
       if(!data.scores?.[me])updates[`scores.${me}`]=Array(18).fill(null);
       if(data.holeInOnes?.[me]===undefined)updates[`holeInOnes.${me}`]=0;
       if(Object.keys(updates).length)await updateDoc(doc(db,"liveRounds",d.id),updates);
-      setLiveId(d.id);setSelCourse(data.courseData);setActiveTourney(data.activeTourney||null);
-      if(data.activeLeagueMatch)setActiveLeagueMatch(data.activeLeagueMatch);
+      initRound({course:data.courseData,holes:data.holeCount||18,nt:data.nineType||"front",tourney:data.activeTourney||null,match:data.activeLeagueMatch||null});
+      setLiveId(d.id);
       setLiveScoreMode(data.scoreMode||"self");setRoundPlayers(pls);setAllScores(scores);
-      setAllShotLogs(prev=>({...prev,[me]:prev[me]||Array.from({length:18},()=>[])}));
+      setAllShotLogs({[me]:Array.from({length:18},()=>[])});
       setHideScores(data.hideScores||false);setUseHdcp(data.useHdcp||false);setHdcps(data.hdcps||{});
-      setPlayMode("setup");setTab("play");setShowJoin(false);setJoinInput("");
+      setShowJoin(false);setJoinInput("");
     }catch(e){alert("Error joining: "+e.message);}
   }
-  async function leaveLive(){
-    if(liveId&&liveData){
+  async function leaveLive(saved){
+    if(liveId&&liveData&&!(saved===true&&liveScoreMode==="self")){// self-scoring: others may still be out there
       try{
         if(liveData.host===me){
           // Host: mark finished so other clients can clean up listeners.
@@ -391,6 +426,11 @@ export default function App(){
       }catch(e){}
     }
     setLiveId(null);setLiveData(null);
+    // Leaving mid-round: other people's cards aren't this phone's to save.
+    if(saved!==true&&isLive){
+      if(isSpectator)initRound({go:false});
+      else if(liveScoreMode==="self"){setRoundPlayers([me]);setAllScores(s=>({[me]:s[me]||Array(18).fill(null)}));}
+    }
   }
   async function syncMyScores(){
     if(!liveId||!me)return;
@@ -421,34 +461,20 @@ export default function App(){
   }
 
   // ─── PGA TOURNAMENT FUNCTIONS ──────────────────────────
-  async function joinTourney(tId){if(tEntries.some(e=>e.tournamentId===tId&&e.player===me))return;const hd=parseInt(myTHdcp)||null;await addDoc(collection(db,"pgaTourneys"),{tournamentId:tId,player:me,round:0,hdcp:hd,createdAt:Date.now()});}
-  async function updateMyTourneyHdcp(tId){const entry=tEntries.find(e=>e.tournamentId===tId&&e.player===me&&e.round===0);const hd=parseInt(myTHdcp)||null;if(entry)await updateDoc(doc(db,"pgaTourneys",entry.id),{hdcp:hd});}
+  async function enterTourney(tId){if(tEntries.some(e=>e.tournamentId===tId&&e.player===me&&e.round===0))return;const hd=parseInt(myTHdcp)||null;await setDoc(doc(db,"pgaTourneys",`${tId}_${encodeURIComponent(me)}_join`),{tournamentId:tId,player:me,round:0,hdcp:hd,createdAt:Date.now()});}
+  const joinTourney=enterTourney;
+  async function updateMyTourneyHdcp(tId){const entry=tEntries.find(e=>e.tournamentId===tId&&e.player===me&&e.round===0);const hd=parseInt(myTHdcp)||null;if(entry)await updateDoc(doc(db,"pgaTourneys",entry.id),{hdcp:hd});else await enterTourney(tId);}
+  // Next unplayed tournament round (1-4, 5 = done). Highest + 1, not count + 1,
+  // so a gap can't make two rounds share a number.
+  const nextTourneyRound=(tid,p,skipId)=>Math.max(0,...tEntries.filter(e=>e.tournamentId===tid&&e.player===p&&e.round>0&&e.id!==skipId).map(e=>e.round))+1;
+  const pgaCourse=pga=>({name:pga.name,level:pga.level,holes:pga.holes,pga:true,tournament:pga.tournament});
   function playTourneyRound(pga){
-    const tid=pga.start;
-    const myRnds=tEntries.filter(e=>e.tournamentId===tid&&e.player===me&&e.round>0);
-    // Use max round + 1 instead of length+1 so a non-contiguous run (R1 + R3
-    // saved, R2 missing) doesn't double-write R3.
-    const playedRounds=myRnds.map(r=>r.round);
-    const nextRd=Math.max(0,...playedRounds)+1;
-    if(nextRd>4)return;
-    if(!tEntries.some(e=>e.tournamentId===tid&&e.player===me)){const hd=parseInt(myTHdcp)||null;addDoc(collection(db,"pgaTourneys"),{tournamentId:tid,player:me,round:0,hdcp:hd,createdAt:Date.now()});}
-    setActiveTourney({key:tid,round:nextRd,tournament:pga.tournament});
-    const course={name:pga.name,level:pga.level,holes:pga.holes,pga:true,tournament:pga.tournament};
-    setSelCourse(course);setRoundPlayers([me]);setAllScores({[me]:Array(18).fill(null)});setAllShotLogs({[me]:Array.from({length:18},()=>[])});
-    // Reset everything else that could leak from a prior round (live, league
-    // match, savedHoleStates, hole count for 9-hole leaguers, hide-scores).
-    setActiveLeagueMatch(null);setLiveId(null);setLiveData(null);setSavedHoleStates({});
-    setHoleCount(18);setNineType("front");setQuickPutts({});
-    setPlayMode("setup");setCurHole(0);setCurPlayerIdx(0);setHideScores(false);setTab("play");
+    const nextRd=nextTourneyRound(pga.start,me);
+    if(nextRd>4||!confirmLeaveRound())return;
+    enterTourney(pga.start).catch(()=>{});
+    initRound({course:pgaCourse(pga),players:[me],tourney:{key:pga.start,round:nextRd,tournament:pga.tournament}});
   }
-  function playCasualPGA(pga){
-    setActiveTourney(null);
-    const course={name:pga.name,level:pga.level,holes:pga.holes,pga:true,tournament:pga.tournament};
-    setSelCourse(course);setRoundPlayers([]);setAllScores({});setAllShotLogs({});
-    setActiveLeagueMatch(null);setLiveId(null);setLiveData(null);setSavedHoleStates({});
-    setHoleCount(18);setNineType("front");setQuickPutts({});
-    setPlayMode("setup");setCurHole(0);setCurPlayerIdx(0);setHideScores(false);setTab("play");
-  }
+  function playCasualPGA(pga){if(confirmLeaveRound())initRound({course:pgaCourse(pga)});}
 
   // ─── LEAGUE FUNCTIONS ─────────────────────────────────
   async function createLeague(name, opts = {}) {
@@ -480,14 +506,37 @@ export default function App(){
       // Forfeit deadline. weeklyDeadlineDays = N means each week's matches
       // must be played within N days of the league's startedAt + (week-1)*7.
       // Null = no deadline. Browser-side checker runs on app load and
-      // auto-forfeits past-deadline matches as a tie.
+      // forfeits matches past their deadline.
       weeklyDeadlineDays: opts.weeklyDeadlineDays != null ? Number(opts.weeklyDeadlineDays) : null,
       createdAt: Date.now()
     });
     setSelectedLeague(ref.id);
   }
   async function updateLeagueConfig(leagueId, patch) {
-    await updateDoc(doc(db, "leagues", leagueId), patch);
+    if (patch.weeklyDeadlineDays) {
+      const lg = leagues.find(l => l.id === leagueId);
+      const late = leagueMatches.filter(m => m.leagueId === leagueId && m.status !== "complete" && matchDeadline({ ...lg, ...patch }, m) < Date.now() && matchDeadline({ ...lg, ...patch }, m) != null).length;
+      if (lg?.status === "active" && late && !confirm(`${late} unplayed match${late === 1 ? " is" : "es are"} already past that deadline and will be forfeited right away. Set it anyway?`)) return;
+    }
+    const batch = writeBatch(db);
+    batch.update(doc(db, "leagues", leagueId), patch);
+    if ("championshipCourse" in patch) {
+      const final = leagueMatches.find(m => m.leagueId === leagueId && m.roundType === "F");
+      if (final && !matchStarted(final)) batch.update(doc(db, "leagueMatches", final.id), { course: patch.championshipCourse, nineType: null });
+    }
+    await batch.commit();
+  }
+  // Lobby only: once a season starts, use Manage instead.
+  async function leaveLeague(lg) {
+    if (lg.status !== "lobby") return;
+    if (lg.creator === me) {
+      if (!confirm(`Delete "${lg.name}"? This removes it for everyone who joined.`)) return;
+      await deleteDoc(doc(db, "leagues", lg.id));
+    } else {
+      if (!confirm(`Leave "${lg.name}"?`)) return;
+      await updateDoc(doc(db, "leagues", lg.id), { players: arrayRemove(me) });
+    }
+    setSelectedLeague("s1");
   }
 
   // ─── CREATOR IN-SEASON EDITS ────────────────────────────
@@ -513,56 +562,80 @@ export default function App(){
     next[weekIdx] = courseName || null;
     await updateDoc(doc(db, "leagues", leagueId), { coursesByRound: next });
     const round = weekIdx + 1;
-    const pending = leagueMatches.filter(m => m.leagueId === leagueId && m.round === round && m.status !== "complete");
-    await Promise.all(pending.map(m => updateDoc(doc(db, "leagueMatches", m.id), { course: courseName || null })));
+    const pending = leagueMatches.filter(m => m.leagueId === leagueId && m.round === round && m.roundType === "regular" && !matchStarted(m));
+    await Promise.all(pending.map(m => updateDoc(doc(db, "leagueMatches", m.id), { course: courseName || null, nineType: null })));
   }
   async function setMatchCourse(matchId, courseName) {
     const match = leagueMatches.find(m => m.id === matchId);
     if (!match) return;
     _assertCreator(match.leagueId);
-    if (match.status === "complete") { alert("Can't change course on a completed match — reset it first."); return; }
-    await updateDoc(doc(db, "leagueMatches", matchId), { course: courseName || null });
+    if (matchStarted(match)) { alert("Someone has already played this match, so its course is locked. Reset the match first to change it."); return; }
+    await updateDoc(doc(db, "leagueMatches", matchId), { course: courseName || null, nineType: null });
   }
-  // Reset a completed match back to pending so players can re-record. Note:
-  // does not retroactively undo any playoff matches that were created from
-  // the completion of regular-season play. The creator should handle that
-  // separately if needed.
+  // Changing a finished match can undo what came after it. Adds that to `batch`:
+  // an unplayed bracket is dropped (it's rebuilt from the new standings) and a
+  // finished league reopens. Returns false if the next round is already under way.
+  function rollbackInto(batch, match) {
+    const lg = leagues.find(l => l.id === match.leagueId);
+    if (!lg) return true;
+    const ms = leagueMatches.filter(m => m.leagueId === lg.id);
+    const reopen = status => { if (lg.status !== status) batch.update(doc(db, "leagues", lg.id), { status, champion: null }); };
+    if (match.roundType === "regular") {
+      const po = ms.filter(m => m.roundType !== "regular");
+      if (po.some(matchStarted)) return false;
+      po.forEach(m => batch.delete(doc(db, "leagueMatches", m.id)));
+      reopen("active");
+    } else {
+      const slot = nextPlayoffSlot(match, effectivePlayoffSize(lg));
+      const next = slot && ms.find(m => m.roundType === slot.roundType && m.matchNum === slot.matchNum);
+      if (next && matchStarted(next)) return false;
+      reopen("playoffs");
+    }
+    return true;
+  }
+  // Put a match back to unplayed so it can be re-recorded. The rounds already
+  // saved for it stay in the players' history as regular rounds.
   async function resetMatch(matchId) {
     const match = leagueMatches.find(m => m.id === matchId);
     if (!match) return;
-    _assertCreator(match.leagueId);
-    await updateDoc(doc(db, "leagueMatches", matchId), {
-      p1Total: null, p2Total: null, p1Par: null, p2Par: null,
-      p1Scores: null, p2Scores: null,
-      winner: null, margin: null, status: "pending", resultsSeenBy: []
+    const lg = _assertCreator(match.leagueId);
+    const batch = writeBatch(db);
+    if (match.status === "complete" && !rollbackInto(batch, match)) { alert("The next playoff round has already started, so this match can't be reset."); return; }
+    batch.update(doc(db, "leagueMatches", matchId), {
+      p1Total: null, p2Total: null, p1Par: null, p2Par: null, p1Scores: null, p2Scores: null,
+      p1Adj: null, p2Adj: null, handicapApplied: false, p1Key: null, p2Key: null,
+      forfeit: false, doubleForfeit: false, suddenDeath: false, nineType: null,
+      winner: null, margin: null, status: "pending", resultsSeenBy: [],
+      // Fresh window, or an overdue match would forfeit again on the next load.
+      ...(lg.weeklyDeadlineDays ? { deadlineOverride: Date.now() + lg.weeklyDeadlineDays * DAY_MS } : {})
     });
+    rounds.filter(r => r.sealedMatchId === matchId).forEach(r => batch.update(doc(db, "rounds", r.id), { sealedMatchId: null, matchType: null, hidden: false, autoHidden: false }));
+    await batch.commit();
   }
   // Forfeit / declare winner without play. Sets margin to 0 since no scores.
   async function forfeitMatch(matchId, winnerName) {
     const match = leagueMatches.find(m => m.id === matchId);
     if (!match) return;
-    _assertCreator(match.leagueId);
-    if (winnerName !== match.player1 && winnerName !== match.player2 && winnerName !== "Tie") return;
+    const lg = _assertCreator(match.leagueId);
+    if (winnerName !== match.player1 && winnerName !== match.player2 && !(winnerName === "Tie" && match.roundType === "regular")) return;
     await updateDoc(doc(db, "leagueMatches", matchId), {
       winner: winnerName, margin: 0, status: "complete", resultsSeenBy: [], forfeit: true
     });
-    const lg = leagues.find(l => l.id === match.leagueId);
-    const lgName = lg?.name || "League";
     await Promise.all([match.player1, match.player2].filter(Boolean).map(p =>
-      writeNotification(p, "match_forfeited", { matchId, leagueId: match.leagueId, leagueName: lgName, winner: winnerName, manual: true })
+      writeNotification(p, "match_forfeited", { matchId, leagueId: match.leagueId, leagueName: lg.name || "League", winner: winnerName, manual: true })
     ));
-    // Advance the bracket if this was a playoff match, and let the progress
-    // checker run so a forfeit that completes the regular season or final
-    // doesn't leave the league stuck in "active"/"playoffs".
-    if (winnerName !== "Tie" && (match.roundType === "QF" || match.roundType === "SF")) {
-      const ps = effectivePlayoffSize(lg);
-      const slot = nextPlayoffSlot(match, ps);
-      if (slot) {
-        const next = leagueMatches.find(x => x.leagueId === match.leagueId && x.roundType === slot.roundType && x.matchNum === slot.matchNum);
-        if (next && !next[slot.slot]) { try { await updateDoc(doc(db, "leagueMatches", next.id), { [slot.slot]: winnerName }); } catch (e) {} }
-      }
-    }
-    try { await checkLeagueProgress(match.leagueId); } catch (e) {}
+  }
+  // Playoff matches need a winner. After a tie the two play off on the board
+  // (sudden death) and either of them, or the creator, records who won.
+  async function settleTie(matchId, winner) {
+    const match = leagueMatches.find(m => m.id === matchId);
+    if (!match || (winner !== match.player1 && winner !== match.player2)) return;
+    if (!confirm(`${winner} won the sudden-death playoff?`)) return;
+    await runTransaction(db, async tx => {
+      const ref = doc(db, "leagueMatches", matchId); const cur = (await tx.get(ref)).data();
+      if (cur?.status !== "complete" || cur.winner !== "Tie") return;
+      tx.update(ref, { winner, margin: 0, suddenDeath: true, resultsSeenBy: [me] });
+    });
   }
   // Extend a specific match's deadline. Pass additionalDays to push the
   // existing deadline forward (or set it from now if none exists). Pass null
@@ -575,13 +648,7 @@ export default function App(){
       await updateDoc(doc(db, "leagueMatches", matchId), { deadlineOverride: null });
       return;
     }
-    const dayMs = 86_400_000;
-    const weekStart = (lg.startedAt || Date.now()) + (match.round - 1) * 7 * dayMs;
-    const baseDeadline = lg.weeklyDeadlineDays
-      ? weekStart + lg.weeklyDeadlineDays * dayMs
-      : Date.now();
-    const current = match.deadlineOverride || baseDeadline;
-    const next = Math.max(Date.now(), current) + Number(additionalDays) * dayMs;
+    const next = Math.max(Date.now(), matchDeadline(lg, match) || 0) + Number(additionalDays) * DAY_MS;
     await updateDoc(doc(db, "leagueMatches", matchId), { deadlineOverride: next });
     // Notify both finalists they got extra time.
     await Promise.all([match.player1, match.player2].filter(Boolean).map(p =>
@@ -603,22 +670,28 @@ export default function App(){
   // and nickname overrides transfer.
   async function replacePlayer(leagueId, oldName, newName) {
     const lg = _assertCreator(leagueId);
+    if (!players.some(p => p.name === newName)) { alert(`There's no player called "${newName}" yet.`); return; }
     if (lg.status !== "active") { alert("Replace only allowed during regular season."); return; }
     if (!oldName || !newName || oldName === newName) return;
     if (lg.players?.includes(newName)) { alert(`${newName} is already in this league.`); return; }
-    const players = (lg.players || []).map(p => p === oldName ? newName : p);
+    const swapped = (lg.players || []).map(p => p === oldName ? newName : p);
     const handicaps = { ...(lg.handicaps || {}) };
     if (handicaps[oldName] != null) { handicaps[newName] = handicaps[oldName]; delete handicaps[oldName]; }
     const nicknames = { ...(lg.nicknames || {}) };
     if (nicknames[oldName]) { nicknames[newName] = nicknames[oldName]; delete nicknames[oldName]; }
-    await updateDoc(doc(db, "leagues", leagueId), { players, handicaps, nicknames });
-    const pending = leagueMatches.filter(m => m.leagueId === leagueId && m.status !== "complete" && (m.player1 === oldName || m.player2 === oldName));
-    await Promise.all(pending.map(m => {
-      const u = {};
-      if (m.player1 === oldName) u.player1 = newName;
-      if (m.player2 === oldName) u.player2 = newName;
-      return updateDoc(doc(db, "leagueMatches", m.id), u);
-    }));
+    const batch = writeBatch(db);
+    batch.update(doc(db, "leagues", leagueId), { players: swapped, handicaps, nicknames, ...(lg.creator === oldName ? { creator: newName } : {}) });
+    leagueMatches.filter(m => m.leagueId === leagueId && m.status !== "complete" && (m.player1 === oldName || m.player2 === oldName)).forEach(m => {
+      // The sub plays the match themselves, so a card the old player had
+      // already turned in for it is dropped.
+      const k = m.player1 === oldName ? "p1" : "p2", other = k === "p1" ? m.p2Total : m.p1Total;
+      batch.update(doc(db, "leagueMatches", m.id), {
+        [k === "p1" ? "player1" : "player2"]: newName,
+        [k + "Total"]: null, [k + "Par"]: null, [k + "Scores"]: null, [k + "Key"]: null, status: other != null ? "in-progress" : "pending"
+      });
+      rounds.filter(r => r.sealedMatchId === m.id && r.player === oldName).forEach(r => batch.update(doc(db, "rounds", r.id), { sealedMatchId: null, matchType: null, hidden: false, autoHidden: false }));
+    });
+    await batch.commit();
     await writeNotification(newName, "league_invite", { leagueId, leagueName: lg.name, replaces: oldName });
   }
 
@@ -628,13 +701,15 @@ export default function App(){
     const lg = _assertCreator(leagueId);
     if (lg.status !== "active") { alert("Add only allowed during regular season."); return; }
     if (!newName || lg.players?.includes(newName)) { alert(`${newName} is already in this league.`); return; }
+    if (!players.some(p => p.name === newName)) { alert(`There's no player called "${newName}" yet.`); return; }
     if ((lg.players?.length || 0) >= MAX_LEAGUE_PLAYERS) { alert(`League already at max ${MAX_LEAGUE_PLAYERS} players.`); return; }
     const existing = lg.players || [];
-    const players = [...existing, newName];
+    const roster = [...existing, newName];
     // One catch-up match per existing player. Append each as a new round so
     // the schedule view groups them together.
     const startRound = (lg.totalRounds || 0) + 1;
-    const writes = existing.map((opp, i) => addDoc(collection(db, "leagueMatches"), {
+    const batch = writeBatch(db);
+    existing.forEach((opp, i) => batch.set(doc(collection(db, "leagueMatches")), {
       leagueId, round: startRound + i, matchNum: 1, roundType: "regular",
       player1: newName, player2: opp,
       course: null, p1Total: null, p2Total: null, p1Par: null, p2Par: null,
@@ -642,10 +717,10 @@ export default function App(){
       winner: null, margin: null, status: "pending", catchUp: true,
       createdAt: Date.now()
     }));
-    await Promise.all(writes);
-    await updateDoc(doc(db, "leagues", leagueId), {
-      players, totalRounds: startRound + existing.length - 1
+    batch.update(doc(db, "leagues", leagueId), {
+      players: roster, totalRounds: startRound + existing.length - 1
     });
+    await batch.commit();
     await writeNotification(newName, "league_invite", { leagueId, leagueName: lg.name });
     await Promise.all(existing.map(p =>
       writeNotification(p, "player_added", { leagueId, leagueName: lg.name, newPlayer: newName })
@@ -658,20 +733,20 @@ export default function App(){
     const lg = _assertCreator(leagueId);
     if (lg.status !== "active") { alert("Remove only allowed during regular season."); return; }
     if (!lg.players?.includes(name)) return;
-    const players = (lg.players || []).filter(p => p !== name);
+    const roster = (lg.players || []).filter(p => p !== name);
+    if (roster.length < 2) { alert("A league needs at least two players."); return; }
     const handicaps = { ...(lg.handicaps || {}) }; delete handicaps[name];
     const nicknames = { ...(lg.nicknames || {}) }; delete nicknames[name];
     const withdrawn = [...(lg.withdrawn || []), name];
-    await updateDoc(doc(db, "leagues", leagueId), { players, handicaps, nicknames, withdrawn });
-    const pending = leagueMatches.filter(m => m.leagueId === leagueId && m.status !== "complete" && (m.player1 === name || m.player2 === name));
-    await Promise.all(pending.map(m => {
-      if (policy === "void") return deleteDoc(doc(db, "leagueMatches", m.id));
-      const opponent = m.player1 === name ? m.player2 : m.player1;
-      return updateDoc(doc(db, "leagueMatches", m.id), {
-        winner: opponent || null, margin: 0, status: "complete", forfeit: true, resultsSeenBy: []
-      });
-    }));
-    await Promise.all(players.map(p =>
+    const batch = writeBatch(db);
+    batch.update(doc(db, "leagues", leagueId), { players: roster, handicaps, nicknames, withdrawn });
+    leagueMatches.filter(m => m.leagueId === leagueId && m.status !== "complete" && (m.player1 === name || m.player2 === name)).forEach(m => {
+      const ref = doc(db, "leagueMatches", m.id);
+      if (policy === "void") batch.delete(ref);
+      else batch.update(ref, { winner: m.player1 === name ? m.player2 : m.player1, margin: 0, status: "complete", forfeit: true, resultsSeenBy: [] });
+    });
+    await batch.commit();
+    await Promise.all(roster.map(p =>
       writeNotification(p, "player_removed", { leagueId, leagueName: lg.name, removedPlayer: name, policy })
     ));
   }
@@ -680,86 +755,108 @@ export default function App(){
     const q2 = query(collection(db,"leagues"), where("code","==",code.toUpperCase()));
     const snap = await getDocs(q2);
     if (snap.empty) { alert("No league found with code: " + code); return; }
-    const d = snap.docs[0]; const data = d.data();
-    if (data.status !== "lobby") { alert("This league has already started!"); return; }
-    if (data.players?.includes(me)) { setSelectedLeague(d.id); return; }
-    if ((data.players?.length || 0) >= MAX_LEAGUE_PLAYERS) {
-      alert(`This league is full (${MAX_LEAGUE_PLAYERS} players max).`);
-      return;
-    }
-    // arrayUnion is race-safe — two simultaneous joiners both land cleanly.
-    await updateDoc(doc(db,"leagues",d.id), { players: arrayUnion(me) });
-    setSelectedLeague(d.id);
+    const id = snap.docs[0].id;
+    // Checked and joined in one step, so nobody slips in after the season starts.
+    const problem = await runTransaction(db, async tx => {
+      const ref = doc(db, "leagues", id); const data = (await tx.get(ref)).data();
+      if (!data) return "That league is gone.";
+      if (data.players?.includes(me)) return null;
+      if (data.status !== "lobby") return "This league has already started!";
+      if ((data.players?.length || 0) >= MAX_LEAGUE_PLAYERS) return `This league is full (${MAX_LEAGUE_PLAYERS} players max).`;
+      tx.update(ref, { players: [...(data.players || []), me] });
+      return null;
+    });
+    if (problem) { alert(problem); return; }
+    setSelectedLeague(id);
   }
 
   async function startLeagueSeason(leagueId) {
-    const lg = leagues.find(l => l.id === leagueId);
-    if (!lg || lg.creator !== me) return;
-    const n = lg.players.length;
-    const fmt = LEAGUE_FORMATS[n];
-    if (!fmt) { alert(`Need ${MIN_LEAGUE_PLAYERS}-${MAX_LEAGUE_PLAYERS} players to start`); return; }
-    const scheduleType = lg.scheduleType || "single";
-    const schedule = generateRRSchedule(lg.players, scheduleType);
-    // If course-of-the-week is configured, pull the round→course map so we
-    // can pre-fill match.course at write time.
-    const coursesByRound = lg.courseRotation === "scheduled" ? (lg.coursesByRound || []) : null;
-    if (coursesByRound) {
-      const missing = schedule.findIndex((_, i) => !coursesByRound[i]);
-      if (missing !== -1) { alert(`Pick a course for week ${missing + 1} before starting.`); return; }
-    }
-    let matchNum = 0;
-    const writes = [];
-    for (let rIdx = 0; rIdx < schedule.length; rIdx++) {
-      const weekCourse = coursesByRound ? coursesByRound[rIdx] : null;
-      for (const [p1, p2] of schedule[rIdx]) {
+    const mine = leagues.find(l => l.id === leagueId);
+    if (!mine || mine.creator !== me) return;
+    // One transaction: the whole schedule and the status flip land together, so
+    // a double tap or a late joiner can't leave a half-built season.
+    const problem = await runTransaction(db, async tx => {
+      const ref = doc(db, "leagues", leagueId); const lg = (await tx.get(ref)).data();
+      if (!lg || lg.status !== "lobby") return null;
+      const fmt = LEAGUE_FORMATS[lg.players.length];
+      if (!fmt) return `Need ${MIN_LEAGUE_PLAYERS}-${MAX_LEAGUE_PLAYERS} players to start`;
+      const schedule = generateRRSchedule(lg.players, lg.scheduleType || "single");
+      // Course-of-the-week leagues pre-fill each match's course.
+      const coursesByRound = lg.courseRotation === "scheduled" ? (lg.coursesByRound || []) : null;
+      const missing = coursesByRound ? schedule.findIndex((_, i) => !coursesByRound[i]) : -1;
+      if (missing !== -1) return `Pick a course for week ${missing + 1} before starting.`;
+      let matchNum = 0;
+      schedule.forEach((week, rIdx) => week.forEach(([p1, p2]) => {
         matchNum++;
-        writes.push(addDoc(collection(db,"leagueMatches"), {
+        tx.set(doc(db, "leagueMatches", `${leagueId}_m${matchNum}`), {
           leagueId, round: rIdx + 1, matchNum, roundType: "regular",
           player1: p1, player2: p2,
-          course: weekCourse, p1Total: null, p2Total: null, p1Par: null, p2Par: null,
+          course: coursesByRound ? coursesByRound[rIdx] : null, p1Total: null, p2Total: null, p1Par: null, p2Par: null,
           p1Scores: null, p2Scores: null,
           winner: null, margin: null, status: "pending",
           createdAt: Date.now()
-        }));
-      }
-    }
-    await Promise.all(writes);
-    // Persist effectivePlayoffSize so we can short-circuit to "complete" if
-    // the creator chose "no playoffs" — checkLeagueProgress reads this back.
-    // Record startedAt for the deadline checker.
-    await updateDoc(doc(db,"leagues",leagueId), {
-      status: "active", totalRounds: schedule.length, currentRound: 1,
-      playoffSize: lg.playoffSizeOverride != null ? lg.playoffSizeOverride : fmt.playoffSize,
-      formatName: fmt.name, startedAt: Date.now()
+        });
+      }));
+      tx.update(ref, {
+        status: "active", totalRounds: schedule.length, currentRound: 1,
+        formatName: fmt.name, startedAt: Date.now()
+      });
+      return null;
     });
+    if (problem) alert(problem);
   }
 
-  function playLeagueMatch(matchIdOrSpecial) {
-    if (matchIdOrSpecial === "s1-final") {
-      const nebraska = allCourses.find(c => c.name === "Nebraska");
-      if (!nebraska) { alert("Nebraska course not found!"); return; }
-      setActiveLeagueMatch({ matchId: "s1-final", leagueId: "s1", isChampionship: true });
-      setSelCourse(nebraska);setRoundPlayers([me]);
-      setAllScores({[me]: Array(18).fill(null)});setAllShotLogs({[me]: Array.from({length:18},()=>[])});
-      setPlayMode("setup");setCurHole(0);setCurPlayerIdx(0);setHideScores(true);setActiveTourney(null);setTab("play");
-      return;
-    }
-    const match = leagueMatches.find(m => m.id === matchIdOrSpecial);
-    if (!match) return;
+  function playLeagueMatch(matchId) {
+    if (activeLeagueMatch?.matchId === matchId && selCourse) { setTab("play"); return; }
+    const match = leagueMatches.find(m => m.id === matchId);
+    if (!match || match.status === "complete") return;
+    if ((match.player1 === me && match.p1Total != null) || (match.player2 === me && match.p2Total != null)) { alert("Your card is already in for this match."); return; }
     let course = null;
     if (match.course) {
-      course = allCourses.find(c => c.name === match.course);
+      course = findCourse(match.course);
       if (!course) { alert("Course not found: " + match.course); return; }
     }
+    if (!confirmLeaveRound()) return;
     // Honor league-level config (hole count, course-of-the-week).
     const lg = leagues.find(l => l.id === match.leagueId);
-    const lgHoleCount = lg?.holeCount === 9 ? 9 : 18;
-    setActiveLeagueMatch({ matchId: match.id, leagueId: match.leagueId, isChampionship: match.roundType === "F", roundType: match.roundType, lockCourse: !!match.course });
-    if (course) setSelCourse(course); else setSelCourse(null);
-    setRoundPlayers([me]);
-    setAllScores({[me]: Array(18).fill(null)});setAllShotLogs({[me]: Array.from({length:18},()=>[])});
-    setHoleCount(lgHoleCount); setNineType("front");
-    setPlayMode("setup");setCurHole(0);setCurPlayerIdx(0);setHideScores(true);setActiveTourney(null);setTab("play");
+    initRound({
+      course, players: [me], holes: lg?.holeCount === 9 ? 9 : 18, nt: match.nineType || "front", hide: true,
+      match: { matchId: match.id, leagueId: match.leagueId, isChampionship: match.roundType === "F", roundType: match.roundType, lockCourse: !!match.course, lockNine: !!match.nineType }
+    });
+  }
+  const findCourse = name => allCourses.find(c => c.name === name);
+  // Both players have to play the same holes, so whoever tees off first fixes
+  // the course (and which nine) for the match. Returns false if play can't start.
+  async function claimMatch() {
+    let r;
+    try {
+      r = await Promise.race([runTransaction(db, async tx => {
+        const ref = doc(db, "leagueMatches", activeLeagueMatch.matchId); const m = (await tx.get(ref)).data();
+        if (!m) return { stop: "This match is no longer in the league." };
+        const mine = [["player1", "p1Total"], ["player2", "p2Total"]].filter(([k]) => roundPlayers.includes(m[k]));
+        if (!mine.length) return {};
+        if (m.status === "complete") return { stop: "This match has already been decided." };
+        if (mine.some(([, t]) => m[t] != null)) return { stop: "A card is already in for this match." };
+        if (m.course && m.course !== selCourse.name) return { course: m.course };
+        if (holeCount === 9 && m.nineType && m.nineType !== nineType) return { nine: m.nineType };
+        if (!m.course || (holeCount === 9 && !m.nineType)) tx.update(ref, { course: selCourse.name, ...(holeCount === 9 ? { nineType } : {}) });
+        return {};
+      }), new Promise(res => setTimeout(() => res({}), 6000))]);
+    } catch (e) { r = {}; } // offline: play on, saving checks again
+    if (r.stop) { alert(r.stop); return false; }
+    if (r.course) {
+      const c = findCourse(r.course);
+      alert(`Your opponent already teed off at ${r.course}, so that's the course for this match.`);
+      if (c) { setSelCourse(c); setActiveLeagueMatch(a => ({ ...a, lockCourse: true })); }
+      return false;
+    }
+    if (r.nine) {
+      alert(`Your opponent played the ${r.nine} 9, so this match is the ${r.nine} 9.`);
+      setNineType(r.nine); setActiveLeagueMatch(a => ({ ...a, lockNine: true }));
+      return false;
+    }
+    setActiveLeagueMatch(a => a && ({ ...a, lockCourse: true, lockNine: true }));
+    return true;
   }
 
   async function revealMatchResults(matchId) {
@@ -774,32 +871,51 @@ export default function App(){
 
   // ─── COURSE CREATOR ────────────────────────────────────
   function resetCreator(){setCcName("");setCcLevel("Medium");setCcTournament("");setCcHoles(Array.from({length:18},(_,i)=>({num:i+1,par:4,rangeMin:10,rangeMax:12})));setCcNine(0);}
-  function setCcHolePar(idx,par){setCcHoles(prev=>{const n=[...prev];n[idx]={...n[idx],par};return n;});}
-  function setCcHoleRange(idx,field,val){const v=parseInt(val)||0;setCcHoles(prev=>{const n=[...prev];n[idx]={...n[idx],[field]:Math.max(1,Math.min(30,v))};return n;});}
-  async function saveCreatedCourse(){if(!ccName.trim())return;const holes=ccHoles.map(h=>({num:h.num,par:h.par,range:[h.rangeMin,Math.max(h.rangeMin,h.rangeMax)]}));await saveCoursetoDB({name:ccName.trim(),level:ccLevel,holes,tournament:ccTournament.trim()});setCreating(false);resetCreator();}
+  const CC_RANGE={3:[5,6],4:[10,12],5:[16,18]};
+  // Changing par swaps in that par's usual range, unless you've typed your own.
+  function setCcHolePar(idx,par){setCcHoles(prev=>{const n=[...prev];const h=n[idx],d=CC_RANGE[h.par];const untouched=+h.rangeMin===d[0]&&+h.rangeMax===d[1];n[idx]={...h,par,...(untouched?{rangeMin:CC_RANGE[par][0],rangeMax:CC_RANGE[par][1]}:{})};return n;});}
+  // Kept as typed; saveCreatedCourse checks the numbers.
+  function setCcHoleRange(idx,field,val){setCcHoles(prev=>{const n=[...prev];n[idx]={...n[idx],[field]:val.replace(/[^0-9]/g,"").slice(0,2)};return n;});}
+  const courseNameTaken=name=>[...allCourses,...PGA_EVENTS].some(c=>c.name.toLowerCase()===name.trim().toLowerCase());
+  async function saveCreatedCourse(){
+    if(!ccName.trim()||savingRef.current)return;
+    if(courseNameTaken(ccName)){alert(`There's already a course called "${ccName.trim()}". Records are kept by name, so pick a different one.`);return;}
+    for(const h of ccHoles){
+      const lo=parseInt(h.rangeMin,10),hi=parseInt(h.rangeMax,10),cap=(h.par-2)*9;
+      const bad=!lo||!hi?"needs both range numbers":lo>hi?`has its range backwards (${lo}-${hi})`:hi>cap?`can't go past ${cap}: a par ${h.par} leaves ${h.par-2} slide${h.par===3?"":"s"} of up to 9 before the putts`:null;
+      if(bad){setCcNine(h.num>9?1:0);alert(`Hole ${h.num} ${bad}.`);return;}
+    }
+    const holes=ccHoles.map(h=>({num:h.num,par:h.par,range:[parseInt(h.rangeMin,10),parseInt(h.rangeMax,10)]}));
+    savingRef.current=true;
+    try{await saveCoursetoDB({name:ccName.trim(),level:ccLevel,holes,tournament:ccTournament.trim()});setCreating(false);resetCreator();}
+    catch(e){alert("Couldn't save the course: "+e.message);}finally{savingRef.current=false;}
+  }
   // Course-generator preview state: generated course held here so the user
   // can rename it (or regenerate) before it's written to Firestore.
   const[pendingGenCourse,setPendingGenCourse]=useState(null);
   const[pendingGenName,setPendingGenName]=useState("");
   function handleGenerate(diff){
-    const en=[...allCourses.map(c=>c.name),...PGA_2026.map(c=>c.name)];
+    const en=[...allCourses.map(c=>c.name),...PGA_EVENTS.map(c=>c.name)];
     const course=generateCourse(diff,en);
     setPendingGenCourse(course);
     setPendingGenName(course.name);
   }
   async function confirmGeneratedCourse(){
-    if(!pendingGenCourse)return;
+    if(!pendingGenCourse||savingRef.current)return;
     const finalName=(pendingGenName||"").trim()||pendingGenCourse.name;
+    if(courseNameTaken(finalName)){alert(`There's already a course called "${finalName}". Pick a different name.`);return;}
+    if(!confirmLeaveRound())return;
     const finalCourse={...pendingGenCourse,name:finalName};
-    const id=await saveCoursetoDB(finalCourse);
-    setPendingGenCourse(null);setPendingGenName("");
-    setSelCourse({...finalCourse,id,generated:true});
-    setRoundPlayers([]);setAllScores({});setAllShotLogs({});setPlayMode("setup");
-    setCurHole(0);setCurPlayerIdx(0);setHideScores(false);setTab("play");
+    savingRef.current=true;
+    try{
+      const id=await saveCoursetoDB(finalCourse);
+      setPendingGenCourse(null);setPendingGenName("");
+      initRound({course:{...finalCourse,id,generated:true}});
+    }catch(e){alert("Couldn't save the course: "+e.message);}finally{savingRef.current=false;}
   }
   function regeneratePendingCourse(){
     if(!pendingGenCourse)return;
-    const en=[...allCourses.map(c=>c.name),...PGA_2026.map(c=>c.name)];
+    const en=[...allCourses.map(c=>c.name),...PGA_EVENTS.map(c=>c.name)];
     const next=generateCourse(pendingGenCourse.level,en);
     setPendingGenCourse(next);setPendingGenName(next.name);
   }
@@ -811,22 +927,51 @@ export default function App(){
   }
 
   // ─── PLAY FUNCTIONS ────────────────────────────────────
-  function startRound(course){setSelCourse(course);setRoundPlayers([]);setAllScores({});setAllShotLogs({});setQuickPutts({});setPlayMode("setup");setCurHole(0);setCurPlayerIdx(0);setHideScores(false);setActiveTourney(null);setActiveLeagueMatch(null);setLiveId(null);setLiveData(null);setSavedHoleStates({});setHoleCount(18);setNineType("front");setTab("play");}
-  function addToRound(name){if(!name||roundPlayers.includes(name))return;setRoundPlayers(p=>[...p,name]);setAllScores(s=>({...s,[name]:Array(18).fill(null)}));setAllShotLogs(s=>({...s,[name]:Array.from({length:18},()=>[])}));}
-  function beginPlay(){
-    if(!roundPlayers.length||!selCourse)return;setPlayMode("holes");
-    const startHole=holeCount===9&&nineType==="back"?9:0;
-    setCurHole(startHole);setSavedHoleStates({});
-    if(isLive&&liveScoreMode==="self"){const myIdx=roundPlayers.indexOf(me);setCurPlayerIdx(myIdx>=0?myIdx:0);}else{setCurPlayerIdx(0);}
-    initHoleFor();
+  // Every way into the Play tab goes through here, so nothing (nine, handicaps,
+  // league match, live room…) leaks from the previous round.
+  function initRound({course=null,players:ps=[],holes=18,nt="front",hide=false,tourney=null,match=null,go=true,keepDraft=false}={}){
+    if(!keepDraft)clearDraft();
+    setRoundKey(newRoundKey());setSelCourse(course);setRoundPlayers(ps);
+    setAllScores(Object.fromEntries(ps.map(p=>[p,Array(18).fill(null)])));
+    setAllShotLogs(Object.fromEntries(ps.map(p=>[p,Array.from({length:18},()=>[])])));
+    setQuickPutts({});setHoleState({});setSavedHoleStates({});setPlayMode("setup");setCurHole(0);setCurPlayerIdx(0);setNine(0);setShowScorecard(false);
+    setHoleCount(holes);setNineType(nt);setHideScores(hide);setUseHdcp(false);setHdcps({});
+    setActiveTourney(tourney);setActiveLeagueMatch(match);setLiveId(null);setLiveData(null);
+    if(go)setTab("play");
   }
-  function initHoleFor(){const hs={};roundPlayers.forEach(p=>{hs[p]={shots:[],total:0,onGreen:false,putts:0,done:false,score:null,holeOut:false};});setHoleState(hs);}
+  function confirmLeaveRound(){
+    if(!hasProgress)return true;
+    if(!confirm(`You have a round going at ${selCourse.name}. Leave it? Any scores you haven't saved will be lost.`))return false;
+    if(liveId)leaveLive();
+    return true;
+  }
+  function quitRound(){if(!confirmLeaveRound())return;const lg=!!activeLeagueMatch;initRound({go:false});if(lg)setTab("league");}
+  // Someone stopped part way: leave their card out so everyone else can save.
+  function dropPlayer(p){
+    if(!confirm(`Leave ${p} out of this round? Their scores will be cleared.`))return;
+    setAllScores(s=>({...s,[p]:Array(18).fill(null)}));setAllShotLogs(l=>({...l,[p]:Array.from({length:18},()=>[])}));
+    setSavedHoleStates(hs=>Object.fromEntries(Object.entries(hs).map(([h,st])=>[h,{...st,[p]:emptyHole()}])));setHoleState(st=>({...st,[p]:emptyHole()}));
+  }
+  function startRound(course){if(confirmLeaveRound())initRound({course});}
+  // Picking from the Play tab's list. In a league match only the course changes.
+  function pickCourse(course){if(activeLeagueMatch)setSelCourse(course);else initRound({course});}
+  function switchPlayer(){
+    if(hasProgress&&!confirm("Switch player? Your round stays on this phone, and you can pick it up when you switch back."))return;
+    initRound({go:false,keepDraft:true});setDraftPrompt(null);setNotifications([]);setMe("");setTab("home");
+  }
+  function addToRound(name){if(!name||roundPlayers.includes(name))return;setRoundPlayers(p=>[...p,name]);setAllScores(s=>({...s,[name]:Array(18).fill(null)}));setAllShotLogs(s=>({...s,[name]:Array.from({length:18},()=>[])}));}
+  async function startPlay(mode){
+    if(!roundPlayers.length||!selCourse||isSpectator)return;
+    if(activeLeagueMatch&&!(await claimMatch()))return;
+    if(mode==="quick"){setNine(0);setPlayMode("quick");return;}
+    setPlayMode("holes");navigateToHole(firstHole);
+  }
 
   function recordShot(player,value){
     if(isSpectator)return;
     if(isLive&&liveScoreMode==="self"&&player!==me)return;
     setHoleState(prev=>{
-      const ps={...prev[player]};const hole=selCourse.holes[curHole];if(ps.done)return prev;
+      const was=prev[player]||emptyHole();const ps={...was,shots:[...was.shots]};const hole=selCourse.holes[curHole];if(ps.done)return prev;
       if(value==="HOLEOUT"){ps.holeOut=true;ps.done=true;ps.score=ps.shots.filter(s=>s.type==="slide"||s.type==="OB").length+1;ps.shots.push({type:"holeout",val:"Hole Out!"});return{...prev,[player]:ps};}
       if(ps.onGreen){if(value==="MADE"){ps.putts+=1;ps.shots.push({type:"putt",val:"Made"});ps.done=true;ps.score=ps.shots.filter(s=>s.type==="slide"||s.type==="OB").length+ps.putts;}else{ps.putts+=1;ps.shots.push({type:"putt",val:"Miss"});}}
       else{if(value==="OB"){ps.shots.push({type:"OB",val:0});}else{const num=parseInt(value);const isOver=ps.total>hole.range[1];if(isOver){ps.total-=num;ps.shots.push({type:"slide",val:num,dir:"sub"});}else{ps.total+=num;ps.shots.push({type:"slide",val:num,dir:"add"});}
@@ -841,7 +986,7 @@ export default function App(){
   function undoShot(player){
     if(isSpectator)return;if(isLive&&liveScoreMode==="self"&&player!==me)return;
     setHoleState(prev=>{
-      const ps={...prev[player]};if(!ps.shots.length)return prev;
+      const was=prev[player]||emptyHole();const ps={...was,shots:[...was.shots]};if(!ps.shots.length)return prev;
       if(ps.done){ps.done=false;ps.score=null;}
       const last=ps.shots.pop();
       if(last.type==="holeout"){ps.holeOut=false;}
@@ -857,293 +1002,150 @@ export default function App(){
   function saveCurrentHole(){
     const nextSaved={...savedHoleStates,[curHole]:{...holeState}};
     setSavedHoleStates(nextSaved);
-    setAllScores(prev=>{const ns={...prev};roundPlayers.forEach(p=>{const ps=holeState[p];ns[p]=[...(ns[p]||Array(18).fill(null))];ns[p][curHole]=ps?.done?ps.score:(ps?.shots?.length>0?ps.shots.filter(s=>s.type==="slide"||s.type==="OB").length+(ps.onGreen?ps.putts:0):null);});return ns;});
-    setAllShotLogs(prev=>{const ns={...prev};roundPlayers.forEach(p=>{ns[p]=[...(ns[p]||Array.from({length:18},()=>[]))];ns[p][curHole]=[...(holeState[p]?.shots||[])];});return ns;});
+    // Only a finished hole gets a score. A hole with no shots recorded keeps
+    // what's there (it may have come from Quick Score) unless its shots were undone.
+    setAllScores(prev=>{const ns={...prev};scorers.forEach(p=>{const hs=holeState[p]||emptyHole();const sc=[...(ns[p]||Array(18).fill(null))];if(hs.shots.length)sc[curHole]=hs.done?hs.score:null;else if(allShotLogs[p]?.[curHole]?.length)sc[curHole]=null;ns[p]=sc;});return ns;});
+    setAllShotLogs(prev=>{const ns={...prev};scorers.forEach(p=>{ns[p]=[...(ns[p]||Array.from({length:18},()=>[]))];ns[p][curHole]=[...(holeState[p]?.shots||[])];});return ns;});
     return nextSaved;
   }
   function navigateToHole(targetHole, savedOverride){
     setCurHole(targetHole);
     if(isLive&&liveScoreMode==="self"){const myIdx=roundPlayers.indexOf(me);setCurPlayerIdx(myIdx>=0?myIdx:0);}
-    const states=savedOverride||savedHoleStates;
-    if(states[targetHole]){setHoleState(states[targetHole]);}else{initHoleFor();}
+    const saved=(savedOverride||savedHoleStates)[targetHole]||{};
+    setHoleState(Object.fromEntries(roundPlayers.map(p=>[p,saved[p]||emptyHole()])));
   }
-  function finishHole(){const next=saveCurrentHole();const lastHole=holeCount===9?(nineType==="back"?17:8):17;if(curHole<lastHole){navigateToHole(curHole+1,next);}else setPlayMode("review");}
-  function goToPrevHole(){const firstHole=holeCount===9&&nineType==="back"?9:0;if(curHole<=firstHole)return;const next=saveCurrentHole();navigateToHole(curHole-1,next);}
+  function finishHole(){
+    // Players with nothing recorded all round are just watching.
+    const open=scorers.filter(p=>{const hs=holeState[p];if(hs?.done)return false;if(!hs?.shots.length&&allScores[p]?.[curHole]!=null&&!allShotLogs[p]?.[curHole]?.length)return false;return curHole===firstHole||hs?.shots.length||anyScore(p);});
+    if(open.length&&!confirm(`Hole ${curHole+1} isn't finished for ${open.join(", ")}. Move on without a score? You can come back to it before saving.`))return;
+    const next=saveCurrentHole();if(curHole<lastHole)navigateToHole(curHole+1,next);else setPlayMode("review");
+  }
+  function goToPrevHole(){if(curHole<=firstHole)return;const next=saveCurrentHole();navigateToHole(curHole-1,next);}
+  // From the review screen back to scoring, at a given hole.
+  function editHole(h){
+    if(Object.keys(savedHoleStates).length){navigateToHole(h);setPlayMode("holes");}
+    else{setNine(h>8?1:0);setPlayMode("quick");}
+  }
+
+  // Record cards on a league match. `cards` = {player:{scores,total,par}}. The
+  // match is read fresh inside the transaction, so when both players save at
+  // once the second one always sees the first and the result is worked out.
+  // Throws with .closed when the round can't count for the match any more.
+  async function saveMatchCards(matchId,cards){
+    const lg=leagues.find(l=>l.id===activeLeagueMatch.leagueId);
+    return runTransaction(db,async tx=>{
+      const closed=msg=>{const e=new Error(msg);e.closed=true;return e;};
+      const ref=doc(db,"leagueMatches",matchId);const snap=await tx.get(ref);
+      if(!snap.exists())throw closed("This match is no longer in the league.");
+      const m={id:snap.id,...snap.data()};
+      const mine=[["p1",m.player1],["p2",m.player2]].filter(([,p])=>cards[p]);
+      const res={match:m,players:mine.map(([,p])=>p),first:[],updates:{}};
+      if(!mine.length)return res;// not in this match: just a regular round
+      if(mine.every(([k])=>m[k+"Key"]===roundKey))return res;// retry of a save that went through
+      if(m.status==="complete")throw closed("This match has already been decided.");
+      const dup=mine.find(([k])=>m[k+"Total"]!=null&&m[k+"Key"]!==roundKey);
+      if(dup)throw closed(`${dup[1]} already has a card in for this match.`);
+      if(m.course&&m.course!==selCourse.name)throw closed(`This match is being played at ${m.course}.`);
+      if(holeCount===9&&m.nineType&&m.nineType!==nineType)throw closed(`This match is being played on the ${m.nineType} 9.`);
+      const u=res.updates;u.course=selCourse.name;if(holeCount===9)u.nineType=nineType;
+      mine.forEach(([k,p])=>{u[k+"Total"]=cards[p].total;u[k+"Par"]=cards[p].par;u[k+"Scores"]=cards[p].scores;u[k+"Key"]=roundKey;res.first.push(p);});
+      const now={...m,...u};
+      if(now.p1Total!=null&&now.p2Total!=null){
+        const hcp=p=>lg?.useHandicapScoring?leagueHandicap(lg,p,rounds,m.id):null;
+        Object.assign(u,{status:"complete",resultsSeenBy:[]},matchResult(now,!!lg?.useHandicapScoring,hcp(m.player1),hcp(m.player2)));
+      }else u.status="in-progress";
+      tx.update(ref,u);
+      return res;
+    });
+  }
 
   async function saveRound(){
-   try{
-    const startIdx=holeCount===9&&nineType==="back"?9:0;
-    const endIdx=startIdx+holeCount;
-    const playedHoles=selCourse.holes.slice(startIdx,endIdx);
-    const totalPar=playedHoles.reduce((s,h)=>s+h.par,0);
-    // Snapshot current records BEFORE saving
-    const preRecords = { ...courseRecords };
+    if(savingRef.current)return;
+    const savers=scorers.filter(anyScore);
+    if(!savers.length){alert(isSpectator?"The scorekeeper saves this round for everyone.":"There are no scores to save yet.");return;}
+    const open=savers.filter(p=>missingHoles(p).length);
+    if(open.length){alert("Every hole needs a score before you can save.\n\n"+open.map(p=>`${p}: hole ${missingHoles(p).map(h=>h+1).join(", ")}`).join("\n"));return;}
+    savingRef.current=true;setSaving(true);
+    // Without a signal the save waits and goes through by itself once it's back.
+    const slow=setTimeout(()=>setSaving("slow"),6000);
+    try{
+      const playedHoles=selCourse.holes.slice(firstHole,lastHole+1);
+      const totalPar=playedHoles.reduce((s,h)=>s+h.par,0);
+      const cards=Object.fromEntries(savers.map(p=>[p,{scores:cardOf(p),total:sum(cardOf(p)),par:totalPar}]));
 
-    for(const p of roundPlayers){
-      const sc=allScores[p]||Array(18).fill(null);
-      const playedScores=sc.slice(startIdx,endIdx);
-      const total=playedScores.reduce((s,v)=>s+(v||0),0);const hio=countHIO(playedScores);const hd=useHdcp?(hdcps[p]||null):null;
-      const logs = allShotLogs[p] || [];
-      const playedLogs = logs.slice(startIdx,endIdx);
-      // Prefer the per-shot putts derived from shotLogs; fall back to the
-       // Quick-Score-entered total putts so those rounds aren't excluded
-       // from the Avg Putts stats.
-      const shotLogPutts = playedLogs.reduce((sum, holeLogs) => sum + (holeLogs || []).filter(s => s.type === "putt").length, 0);
-      const quickPuttsValue = quickPutts[p];
-      const derivedPutts = shotLogPutts > 0 ? shotLogPutts : (quickPuttsValue != null && quickPuttsValue !== "" ? Number(quickPuttsValue) : null);
-      // Firestore doesn't support nested arrays — convert to map {0: [...shots], 1: [...shots]}
-      const hasShots = playedLogs.some(h => h && h.length > 0);
-      const shotLogsMap = {};
-      if(hasShots) playedLogs.forEach((shots, i) => { shotLogsMap[String(i)] = shots || []; });
+      // ─── LEAGUE MATCH ── first, because it decides how the rounds are tagged.
+      let match=null;
+      if(activeLeagueMatch){
+        try{match=await saveMatchCards(activeLeagueMatch.matchId,cards);}
+        catch(e){if(!e.closed)throw e;if(!confirm(e.message+"\n\nSave this as a regular round instead?"))return;}
+      }
+      const inMatch=p=>!!match?.players.includes(p);
 
-      // Determine match type for badge display
-      const matchType = activeLeagueMatch
-        ? (activeLeagueMatch.isChampionship ? "championship"
-          : (()=>{ const m = leagueMatches.find(x=>x.id===activeLeagueMatch.matchId); return m?.roundType==="SF"||m?.roundType==="QF" ? "playoff" : "league"; })())
-        : activeTourney ? "pga"
-        : null;
-
-      if(p===me||!isLive||isKeeperHost){
-        await saveRoundToDB({
-          player:p, course:selCourse.name, courseLevel:selCourse.level,
-          date:new Date().toISOString().split("T")[0],
-          scores:playedScores, total, par:totalPar,
-          holesPlayed:holeCount, holeCount:holeCount,
-          nineType:holeCount===9?nineType:null,
-          diff:total-totalPar, holeInOnes:hio,
-          hidden:hideScores, autoHidden:hideScores&&!!activeLeagueMatch, hdcp:hd, adjTotal:hd?total-hd:null,
-          sealedMatchId:activeLeagueMatch&&activeLeagueMatch.matchId!=="s1-final"?activeLeagueMatch.matchId:null,
-          matchType: matchType,
+      // ─── ROUNDS ──
+      for(const p of savers){
+        const{scores,total}=cards[p];const hd=useHdcp?(hdcps[p]||null):null;
+        const playedLogs=(allShotLogs[p]||[]).slice(firstHole,lastHole+1);
+        // Putts come from the shot log when there is one, else from the total
+        // typed in on the review screen.
+        const hasShots=playedLogs.some(h=>h&&h.length>0);
+        const typed=quickPutts[p];
+        const putts=hasShots?playedLogs.reduce((n,h)=>n+(h||[]).filter(x=>x.type==="putt").length,0):typed!=null&&typed!==""?Number(typed):null;
+        // Firestore doesn't support nested arrays — convert to map {0: [...shots], 1: [...shots]}
+        const shotLogs=hasShots?Object.fromEntries(playedLogs.map((h,i)=>[String(i),h||[]])):null;
+        const hidden=activeLeagueMatch?inMatch(p)&&hideScores:hideScores;
+        const id=roundDocId(roundKey,p);
+        await setDoc(doc(db,"rounds",id),{
+          player:p,course:selCourse.name,courseLevel:selCourse.level||null,date:todayStr(),
+          scores,total,par:totalPar,diff:total-totalPar,holeInOnes:countHIO(scores),
+          holesPlayed:holeCount,holeCount,nineType:holeCount===9?nineType:null,
+          hidden,autoHidden:hidden&&inMatch(p),hdcp:hd,adjTotal:hd?total-hd:null,
+          sealedMatchId:inMatch(p)?match.match.id:null,
+          matchType:inMatch(p)?(match.match.roundType==="F"?"championship":match.match.roundType==="regular"?"league":"playoff"):activeTourney?"pga":null,
           // Par-3 rounds are excluded from handicap/aggregate stats but kept
           // visible in Recent Rounds and per-course leaderboards.
-          par3: !!selCourse.par3,
-          shotLogs: hasShots ? shotLogsMap : null,
-          totalPutts: derivedPutts,
-          courseHoles: playedHoles
+          par3:!!selCourse.par3,shotLogs,totalPutts:putts,courseHoles:playedHoles,createdAt:Date.now()
         });
         if(activeTourney){
-          // Per-round PGA hdcp/adjTotal are NOT persisted: tBoard recomputes
-          // adjusted totals from the player's current join-doc hdcp so a
-          // mid-tournament hdcp update applies to all rounds, past and future.
-          const existing=tEntries.find(e=>e.tournamentId===activeTourney.key&&e.player===p&&e.round===activeTourney.round);
-          if(!existing){await addDoc(collection(db,"pgaTourneys"),{tournamentId:activeTourney.key,player:p,round:activeTourney.round,scores:playedScores,total,par:totalPar,holeInOnes:hio,date:new Date().toISOString().split("T")[0],createdAt:Date.now()});}
+          // hdcp/adjusted totals aren't stored per round: tBoard works them out
+          // from the player's current entry, so an update applies to all rounds.
+          const rd=nextTourneyRound(activeTourney.key,p,id);
+          if(rd<=4)await setDoc(doc(db,"pgaTourneys",id),{tournamentId:activeTourney.key,player:p,round:rd,scores,total,par:totalPar,holeInOnes:countHIO(scores),date:todayStr(),createdAt:Date.now()});
         }
       }
-    }
 
-    // ─── LEAGUE MATCH SAVE ─────────────────────────────
-    if(activeLeagueMatch && activeLeagueMatch.matchId !== "s1-final"){
-      const match = leagueMatches.find(m=>m.id===activeLeagueMatch.matchId);
-      if(match){
-        // In keeper-host mode the host scores both players, so we write
-        // whichever of player1/player2 are in this round. In any other
-        // mode we only have our own totals.
-        const playersToWrite = isKeeperHost
-          ? [match.player1, match.player2].filter(p => p && roundPlayers.includes(p))
-          : [me];
-        const updates={};
-        let p1Tot=match.p1Total, p2Tot=match.p2Total;
-        let p1Done=match.p1Total!=null, p2Done=match.p2Total!=null;
-        playersToWrite.forEach(p=>{
-          const psc=allScores[p]||Array(18).fill(null);
-          const ptot=psc.reduce((s,v)=>s+(v||0),0);
-          if(match.player1===p){updates.p1Total=ptot;updates.p1Par=totalPar;updates.p1Scores=psc;p1Tot=ptot;p1Done=true;}
-          else if(match.player2===p){updates.p2Total=ptot;updates.p2Par=totalPar;updates.p2Scores=psc;p2Tot=ptot;p2Done=true;}
-        });
-        if(Object.keys(updates).length){
-          if(!match.course)updates.course=selCourse.name;
-          if(p1Done&&p2Done&&p1Tot!=null&&p2Tot!=null){
-            updates.status="complete";updates.resultsSeenBy=[];
-            // Adjusted totals when the league has handicap scoring enabled.
-            // We persist both raw totals (already in p1Total/p2Total) and the
-            // adjusted values used for winner determination so the match
-            // detail can show both.
-            const lg=leagues.find(l=>l.id===match.leagueId);
-            const useHcp=!!lg?.useHandicapScoring;
-            const cap=lg?.handicapCap;
-            const clamp=v=>{if(v==null||cap==null)return v;const a=Math.abs(cap);return Math.max(-a,Math.min(a,v));};
-            // Resolve handicap from the configured source. Manual reads the
-            // creator-set override; auto computes from the player's full
-            // round history at score-time.
-            const resolveHcp=(player)=>{
-              if(!useHcp||!player)return null;
-              if((lg?.handicapSource||"manual")==="auto"){
-                // Match the league's hole count so a 9-hole league reads the
-                // player's 9-hole history, not their 18-hole history.
-                const lgHoles=lg?.holeCount===9?9:18;
-                const pr=rounds.filter(r=>r.player===player&&(r.holeCount||r.holesPlayed||18)===lgHoles);
-                return clamp(calcHandicap(pr));
-              }
-              return clamp(lg?.handicaps?.[player]);
-            };
-            const h1=resolveHcp(match.player1);
-            const h2=resolveHcp(match.player2);
-            const adj1=useHcp&&h1!=null?p1Tot-h1:p1Tot;
-            const adj2=useHcp&&h2!=null?p2Tot-h2:p2Tot;
-            if(useHcp){updates.p1Adj=adj1;updates.p2Adj=adj2;updates.handicapApplied=true;}
-            if(adj1<adj2){updates.winner=match.player1;updates.margin=adj2-adj1;}
-            else if(adj2<adj1){updates.winner=match.player2;updates.margin=adj1-adj2;}
-            else{updates.winner="Tie";updates.margin=0;}
-          }else{updates.status="in-progress";}
-          await updateDoc(doc(db,"leagueMatches",match.id),updates);
-          // ─── NOTIFICATIONS for this match save ───
-          // If the match is now complete, notify the opponent ("results
-          // unlocked"). If it's still in-progress, notify the opponent that
-          // it's their turn.
-          if(updates.status==="complete"){
-            // Advance bracket: if this is a playoff match, write the winner
-            // into the next round's open slot before announcing results.
-            if(updates.winner&&updates.winner!=="Tie"&&(match.roundType==="QF"||match.roundType==="SF")){
-              const ps=effectivePlayoffSize(lg);
-              const slot=nextPlayoffSlot(match,ps);
-              if(slot){
-                const next=leagueMatches.find(x=>x.leagueId===match.leagueId&&x.roundType===slot.roundType&&x.matchNum===slot.matchNum);
-                if(next&&!next[slot.slot]){
-                  try{await updateDoc(doc(db,"leagueMatches",next.id),{[slot.slot]:updates.winner});}catch(e){}
-                }
-              }
-            }
-            await checkLeagueProgress(match.leagueId);
-            const lgName=lg?.name||"League";
-            await Promise.all([match.player1, match.player2].filter(Boolean).map(p =>
-              writeNotification(p, "results_unlocked", { matchId: match.id, leagueId: match.leagueId, leagueName: lgName, roundType: match.roundType })
-            ));
-          } else if(updates.status==="in-progress"){
-            // The player(s) who just played are the ones in playersToWrite.
-            // Notify the OTHER finalist if they haven't played yet — but only
-            // on the FIRST non-null write per player so an edit/resave doesn't
-            // re-spam the opponent.
-            const lgName=lg?.name||"League";
-            const p1FirstWrite = playersToWrite.includes(match.player1) && match.p1Total == null;
-            const p2FirstWrite = playersToWrite.includes(match.player2) && match.p2Total == null;
-            if(p1FirstWrite && match.player2 && match.p2Total == null) {
-              await writeNotification(match.player2, "your_turn", { matchId: match.id, leagueId: match.leagueId, leagueName: lgName, opponent: match.player1, roundType: match.roundType });
-            }
-            if(p2FirstWrite && match.player1 && match.p1Total == null) {
-              await writeNotification(match.player1, "your_turn", { matchId: match.id, leagueId: match.leagueId, leagueName: lgName, opponent: match.player2, roundType: match.roundType });
-            }
-          }
-        }
+      // Everything is stored. From here on, problems mustn't look like a failed save.
+      if(match?.first.length){
+        const m=match.match;const info={matchId:m.id,leagueId:m.leagueId,leagueName:leagues.find(l=>l.id===m.leagueId)?.name||"League",roundType:m.roundType};
+        const pair=[m.player1,m.player2].filter(Boolean);
+        if(match.updates.status==="complete")pair.forEach(p=>writeNotification(p,"results_unlocked",info));
+        else pair.filter(p=>!match.first.includes(p)).forEach(p=>writeNotification(p,"your_turn",{...info,opponent:match.first[0]}));
       }
-    }
-
-    if(isLive){await syncMyScores();}
-
-    // ─── COURSE RECORD CHECK (18-hole only) ───
-    // Pick the lowest qualifying total in this round; that's the actual new
-    // record holder. Previously this celebrated the first player iterated,
-    // even if a later player in the same round shot lower.
-    // Skip the course-record celebration entirely for sealed league rounds —
-    // the score will leak to the opponent in the notification payload before
-    // they've revealed their own match. Records will surface naturally once
-    // the match unseals (computeCourseRecords reads unsealed rounds).
-    let recordBroken = false;
-    const isSealedLeagueRound = activeLeagueMatch && activeLeagueMatch.matchId !== "s1-final";
-    if (holeCount === 18 && !isSealedLeagueRound) {
-      const courseName = selCourse.name;
-      const old = preRecords[courseName];
-      let best = null;
-      for (const p of roundPlayers) {
-        const sc = allScores[p] || Array(18).fill(null);
-        const total = sc.reduce((s, v) => s + (v || 0), 0);
-        const holesPlayed = sc.filter(v => v !== null).length;
-        if (holesPlayed !== 18) continue;
-        if ((!old || total < old.total) && (!best || total < best.total)) {
-          best = { player: p, total };
-        }
+      if(isLive){
+        // Self-scoring rooms close once everyone's card is saved.
+        if(liveScoreMode==="self")syncMyScores().then(()=>updateDoc(doc(db,"liveRounds",liveId),{saved:arrayUnion(me),...(liveData.players.every(p=>p===me||(liveData.saved||[]).includes(p))?{status:"finished"}:{})})).catch(()=>{});
+        else syncMyScores();
+        leaveLive(true);
       }
-      if (best) {
-        const dest = activeTourney ? "home" : activeLeagueMatch ? "league" : "leaderboard";
-        setNewRecordInfo({ player: best.player, course: courseName, newScore: best.total, newPar: totalPar, oldRecord: old || null, navigateTo: dest });
-        recordBroken = true;
-        // Notify everyone who's played this course (other than the recorder)
-        // that the record was broken. Distinct, unsealed players only.
-        const recipients = [...new Set(rounds
-          .filter(r => r.course === courseName && r.player !== best.player && !isRoundSealed(r, leagueMatches, me))
-          .map(r => r.player)
-        )];
-        await Promise.all(recipients.map(p =>
-          writeNotification(p, "course_record", { course: courseName, player: best.player, score: best.total, par: totalPar, oldScore: old?.total || null })
-        ));
-      }
-    }
 
-    if (!recordBroken) {
-      if(activeTourney){setActiveTourney(null);setShowTourney(true);setTab("home");}
-      else if(activeLeagueMatch){setActiveLeagueMatch(null);setTab("league");}
-      else setTab("leaderboard");
-    }
-    if(isLive)leaveLive();
-    // Round is saved — drop any in-progress draft.
-    clearDraft();
-   }catch(e){alert("Save error: "+e.message);console.error(e);}
+      // ─── COURSE RECORD (18 holes) ── not for league or hidden rounds, whose
+      // scores would leak; those surface once the match is revealed.
+      const dest=activeTourney?"home":activeLeagueMatch?"league":"leaderboard";
+      const old=courseRecords[selCourse.name];
+      const best=holeCount===18&&!activeLeagueMatch&&!hideScores?savers.map(p=>({player:p,total:cards[p].total})).sort((a,b)=>a.total-b.total)[0]:null;
+      const record=best&&(!old||best.total<old.total)?best:null;
+      if(record)[...new Set(rounds.filter(r=>r.course===selCourse.name&&r.player!==record.player).map(r=>r.player))].forEach(p=>
+        writeNotification(p,"course_record",{course:selCourse.name,player:record.player,score:record.total,par:totalPar,oldScore:old?.total||null}));
+
+      initRound({go:false});
+      setLbHoleFilter(holeCount);
+      if(activeTourney)setShowTourney(true);
+      if(record)setNewRecordInfo({player:record.player,course:selCourse.name,newScore:record.total,newPar:totalPar,oldRecord:old||null,navigateTo:dest});
+      setTab(dest);
+    }catch(e){alert("Your round wasn't saved: "+e.message+"\n\nIt's still here. Check your connection and tap Save again.");console.error(e);}
+    finally{clearTimeout(slow);savingRef.current=false;setSaving(false);}
   }
 
-  function dismissRecord() {
-    const dest = newRecordInfo?.navigateTo || "leaderboard";
-    setNewRecordInfo(null);
-    if (activeTourney) { setActiveTourney(null); setShowTourney(true); }
-    if (activeLeagueMatch) setActiveLeagueMatch(null);
-    setTab(dest);
-  }
-
-  // ─── CHECK LEAGUE PROGRESS (AUTO-ADVANCE) ────────────
-  async function checkLeagueProgress(leagueId){
-    const lg=leagues.find(l=>l.id===leagueId);
-    if(!lg||(lg.status!=="active"&&lg.status!=="playoffs"))return;
-    const allMatches=leagueMatches.filter(m=>m.leagueId===leagueId);
-
-    // Case 1: in playoffs and the F match has a winner → complete the league.
-    if(lg.status==="playoffs"){
-      const finalMatch=allMatches.find(m=>m.roundType==="F");
-      if(finalMatch&&finalMatch.status==="complete"&&finalMatch.winner&&finalMatch.winner!=="Tie"){
-        await updateDoc(doc(db,"leagues",leagueId),{status:"complete"});
-        await Promise.all((lg.players||[]).map(p =>
-          writeNotification(p, "season_complete", { leagueId, leagueName: lg.name, champion: finalMatch.winner })
-        ));
-      }
-      return;
-    }
-
-    // Case 2: regular season just finished — build the bracket OR finish.
-    const regMatches=allMatches.filter(m=>m.roundType==="regular");
-    const allDone=regMatches.length>0&&regMatches.every(m=>m.status==="complete");
-    if(allDone&&!allMatches.some(m=>m.roundType!=="regular")){
-      const stats={};
-      lg.players.forEach(p=>{stats[p]={player:p,pts:0,diff:0};});
-      regMatches.forEach(m=>{
-        if(m.winner===m.player1){stats[m.player1].pts+=2;}
-        else if(m.winner===m.player2){stats[m.player2].pts+=2;}
-        else if(m.winner==="Tie"){stats[m.player1].pts+=1;stats[m.player2].pts+=1;}
-        stats[m.player1].diff+=(m.p1Total||0)-(m.p1Par||0);
-        stats[m.player2].diff+=(m.p2Total||0)-(m.p2Par||0);
-      });
-      const sorted=Object.values(stats).sort((a,b)=>b.pts-a.pts||(a.diff-b.diff));
-      const fmt=LEAGUE_FORMATS[lg.players.length];
-      if(!fmt)return;
-      const ps=effectivePlayoffSize(lg);
-      // No playoffs: league completes immediately after the regular season.
-      if(ps===0){
-        const champion=sorted[0]?.player||null;
-        await updateDoc(doc(db,"leagues",leagueId),{status:"complete"});
-        await Promise.all((lg.players||[]).map(p =>
-          writeNotification(p, "season_complete", { leagueId, leagueName: lg.name, champion })
-        ));
-        return;
-      }
-      const seeds=sorted.slice(0,ps);
-      const matches=buildPlayoffMatches(leagueId,lg.totalRounds,seeds,fmt,{
-        playoffSize:ps,
-        championshipCourse:lg.championshipCourse||null
-      });
-      await Promise.all(matches.map(m=>addDoc(collection(db,"leagueMatches"),{...m,createdAt:Date.now()})));
-      await updateDoc(doc(db,"leagues",leagueId),{status:"playoffs"});
-      // Notify every player in the league.
-      await Promise.all((lg.players||[]).map(p =>
-        writeNotification(p, "playoffs_created", { leagueId, leagueName: lg.name })
-      ));
-    }
-  }
+  function dismissRecord() { setNewRecordInfo(null); }
 
   function parseScoreInput(val){
     if(val==="" || val==null) return null;
@@ -1151,7 +1153,9 @@ export default function App(){
     if(Number.isNaN(n)) return null;
     return Math.max(1, Math.min(15, n));
   }
-  function setQuickScore(player,hole,val){setAllScores(s=>{const ns={...s};ns[player]=[...(ns[player]||Array(18).fill(null))];ns[player][hole]=parseScoreInput(val);return ns;});}
+  function setQuickScore(player,hole,val){setAllScores(s=>{const ns={...s};ns[player]=[...(ns[player]||Array(18).fill(null))];ns[player][hole]=parseScoreInput(val);return ns;});
+    // A typed score replaces anything recorded shot by shot on that hole.
+    if(allShotLogs[player]?.[hole]?.length){setAllShotLogs(l=>({...l,[player]:l[player].map((h,i)=>i===hole?[]:h)}));setSavedHoleStates(h=>h[hole]?{...h,[hole]:{...h[hole],[player]:emptyHole()}}:h);}}
   function getRunningScore(player){
     const sc=allScores[player]||Array(18).fill(null);const thru=curHole;
     const completed=sc.slice(0,thru).reduce((s,v)=>s+(v||0),0);
@@ -1180,7 +1184,10 @@ export default function App(){
   // back into themselves. Big multi-doc write but well within free tier.
   async function mergePlayer(fromName, toName) {
     if (!fromName || !toName || fromName === toName) return;
-    if (!confirm(`Merge "${fromName}" into "${toName}"?\n\nAll of ${fromName}'s rounds, league matches, and notifications will be reattributed to ${toName}. The ${fromName} profile will be deleted. This cannot be undone.`)) return;
+    if (leagues.some(l => l.status !== "complete" && l.players?.includes(fromName) && l.players.includes(toName))) { alert(`${fromName} and ${toName} are both in the same league, so they can't be merged while it's running.`); return; }
+    const typed = prompt(`This moves ALL of ${fromName}'s rounds, league matches and notifications to ${toName} and deletes ${fromName}. It can't be undone.\n\nOnly do this if they're both you. Type ${fromName} to confirm:`);
+    if (typed == null) return;
+    if (typed.trim().toLowerCase() !== fromName.trim().toLowerCase()) { alert("The name didn't match, so nothing was changed."); return; }
     try {
       // Rounds
       const ridUpdates = rounds.filter(r => r.player === fromName).map(r =>
@@ -1194,6 +1201,7 @@ export default function App(){
         if (m.player1 === fromName) u.player1 = toName;
         if (m.player2 === fromName) u.player2 = toName;
         if (m.winner === fromName) u.winner = toName;
+        if (m.resultsSeenBy?.includes(fromName)) u.resultsSeenBy = [...new Set(m.resultsSeenBy.map(p => p === fromName ? toName : p))];
         return updateDoc(doc(db, "leagueMatches", m.id), u);
       });
       await Promise.all(matchUpdates);
@@ -1204,6 +1212,8 @@ export default function App(){
       const lgUpdates = leagues.filter(lg => lg.players?.includes(fromName) || lg.handicaps?.[fromName] != null || lg.nicknames?.[fromName] != null);
       for (const lg of lgUpdates) {
         const u = {};
+        if (lg.creator === fromName) u.creator = toName;
+        if (lg.champion === fromName) u.champion = toName;
         if (lg.players?.includes(fromName)) {
           const newPlayers = lg.players.map(p => p === fromName ? toName : p);
           // Dedup if toName was already in the league.
@@ -1227,8 +1237,8 @@ export default function App(){
       const pgaSnap = await getDocs(query(collection(db, "pgaTourneys"), where("player", "==", fromName)));
       await Promise.all(pgaSnap.docs.map(d => updateDoc(d.ref, { player: toName })));
       // Delete the source player doc
-      const oldPlayer = players.find(p => p.name === fromName);
-      if (oldPlayer) await deleteDoc(doc(db, "players", oldPlayer.id));
+      const oldDocs = await getDocs(query(collection(db, "players"), where("name", "==", fromName)));
+      await Promise.all(oldDocs.docs.map(d => deleteDoc(d.ref)));
       alert(`Merged. ${fromName}'s data is now under ${toName}.`);
       // Drop back to root so any stale state from the merged player clears.
       closePlayerProfile();
@@ -1239,11 +1249,12 @@ export default function App(){
 
   // ─── EDIT ROUND (Feature 10) ───────────────────────────
   async function saveEditedRound() {
-    if (!detailRound || !editScores) return;
-    const newTotal = editScores.reduce((s, v) => s + (v || 0), 0);
+    if (!detailRound || !editScores || savingRef.current) return;
+    if (editScores.some(v => v == null)) { alert("Every hole needs a score."); return; }
+    const newTotal = sum(editScores);
     const newDiff = newTotal - detailRound.par;
-    const newHolesPlayed = editScores.filter(v => v !== null).length;
-    const newHIO = editScores.filter(v => v === 1).length;
+    const newHolesPlayed = editScores.length;
+    const newHIO = countHIO(editScores);
 
     let newShotLogs = detailRound.shotLogs ? [...detailRound.shotLogs] : null;
     let newTotalPutts = detailRound.totalPutts;
@@ -1256,9 +1267,9 @@ export default function App(){
     }
     const newAdjTotal = detailRound.hdcp ? newTotal - detailRound.hdcp : null;
 
-    if (detailRound.sealedMatchId) {
-      if (!confirm("This round is part of a league match. Editing will update the match result. Continue?")) return;
-    }
+    const match = detailRound.sealedMatchId ? leagueMatches.find(m => m.id === detailRound.sealedMatchId) : null;
+    const slot = match?.player1 === detailRound.player ? "p1" : match?.player2 === detailRound.player ? "p2" : null;
+    if (slot && !confirm("This round is part of a league match. Editing will update the match result. Continue?")) return;
 
     // Convert shotLogs back to map format for Firestore
     let shotLogsForSave = null;
@@ -1270,58 +1281,29 @@ export default function App(){
       }
     }
 
-    await updateDoc(doc(db, "rounds", detailRound.id), {
+    const batch = writeBatch(db);
+    batch.update(doc(db, "rounds", detailRound.id), {
       scores: editScores, total: newTotal, diff: newDiff,
       holesPlayed: newHolesPlayed, holeInOnes: newHIO,
       shotLogs: shotLogsForSave, totalPutts: newTotalPutts,
       adjTotal: newAdjTotal
     });
-
-    if (detailRound.sealedMatchId) {
-      const match = leagueMatches.find(m => m.id === detailRound.sealedMatchId);
-      if (match) {
-        const isP1 = match.player1 === detailRound.player;
-        const updates = {};
-        if (isP1) updates.p1Total = newTotal; else updates.p2Total = newTotal;
-        const p1T = isP1 ? newTotal : match.p1Total;
-        const p2T = isP1 ? match.p2Total : newTotal;
-        if (p1T != null && p2T != null) {
-          // Mirror saveRound's handicap-aware winner determination so an edit
-          // doesn't silently switch back to raw-totals scoring.
-          const lg = leagues.find(l => l.id === match.leagueId);
-          const useHcp = !!lg?.useHandicapScoring;
-          const cap = lg?.handicapCap;
-          const clamp = v => { if (v==null||cap==null) return v; const a=Math.abs(cap); return Math.max(-a, Math.min(a, v)); };
-          const resolveHcp = (player) => {
-            if (!useHcp || !player) return null;
-            if ((lg?.handicapSource||"manual")==="auto") {
-              const lgHoles = lg?.holeCount === 9 ? 9 : 18;
-              const pr = rounds.filter(r => r.player===player && (r.holeCount||r.holesPlayed||18)===lgHoles);
-              return clamp(calcHandicap(pr));
-            }
-            return clamp(lg?.handicaps?.[player]);
-          };
-          const h1 = resolveHcp(match.player1);
-          const h2 = resolveHcp(match.player2);
-          const adj1 = useHcp && h1!=null ? p1T-h1 : p1T;
-          const adj2 = useHcp && h2!=null ? p2T-h2 : p2T;
-          if (useHcp) { updates.p1Adj = adj1; updates.p2Adj = adj2; updates.handicapApplied = true; }
-          const prevWinner = match.winner;
-          if (adj1 < adj2) { updates.winner = match.player1; updates.margin = adj2-adj1; }
-          else if (adj2 < adj1) { updates.winner = match.player2; updates.margin = adj1-adj2; }
-          else { updates.winner = "Tie"; updates.margin = 0; }
-          // If the winner flipped, force a fresh reveal cycle so the opponent
-          // sees the updated outcome.
-          if (prevWinner !== updates.winner) updates.resultsSeenBy = [];
-        }
-        await updateDoc(doc(db, "leagueMatches", match.id), updates);
-        // Standings might re-seed downstream playoffs; let progress checker
-        // see the new state. Safe no-op if league is already past its RR.
-        if (match.roundType === "regular") {
-          try { await checkLeagueProgress(match.leagueId); } catch (e) {}
-        }
+    if (slot) {
+      const u = { [slot + "Total"]: newTotal, [slot + "Scores"]: editScores };
+      if (match.status === "complete" && !match.forfeit && match.p1Total != null && match.p2Total != null) {
+        // Same handicaps as when it was decided, so only the edit moves the result.
+        const h = k => match.handicapApplied && match[k + "Adj"] != null ? match[k + "Total"] - match[k + "Adj"] : null;
+        const res = matchResult({ ...match, ...u }, !!match.handicapApplied, h("p1"), h("p2"));
+        if (match.suddenDeath) { if (res.winner === "Tie") res.winner = match.winner; else res.suddenDeath = false; }
+        const flipped = res.winner !== match.winner;
+        if ((flipped || match.roundType === "regular") && !rollbackInto(batch, match) && flipped) { alert("This would change who won, and the next playoff round has already started. Nothing was changed."); return; }
+        // New winner → both players get to reveal it again.
+        Object.assign(u, res, flipped ? { resultsSeenBy: [] } : {});
       }
+      batch.update(doc(db, "leagueMatches", match.id), u);
     }
+    savingRef.current = true;
+    try { await batch.commit(); } catch (e) { alert("Couldn't save the changes: " + e.message); return; } finally { savingRef.current = false; }
 
     setEditingRound(false); setEditScores(null); setDetailRound(null);
   }
@@ -1384,15 +1366,10 @@ export default function App(){
           </div>
           <div style={{background:C.card,borderRadius:12,padding:14,border:`1px solid ${C.border}`,display:"flex",flexDirection:"column",gap:8}}>
             <div style={{fontSize:11,color:C.muted}}>Add new player</div>
-            <input id="sg-new-player" placeholder="Your name" style={{...inputS,width:"100%"}} onKeyDown={async(e)=>{
-              if(e.key!=="Enter")return;
-              const name=e.target.value.trim();
-              if(!name)return;
-              if(players.some(p=>p.name.toLowerCase()===name.toLowerCase())){setMe(players.find(p=>p.name.toLowerCase()===name.toLowerCase()).name);return;}
-              try{await addDoc(collection(db,"players"),{name,createdAt:Date.now()});}catch(err){}
-              setMe(name);
-            }}/>
-            <div style={{fontSize:10,color:C.muted}}>Press Enter to add and continue.</div>
+            <div style={{display:"flex",gap:8}}>
+              <input id="sg-new-player" value={newPlayer} onChange={e=>setNewPlayer(e.target.value)} maxLength={30} placeholder="Your name" style={{...inputS,flex:1}} onKeyDown={e=>{if(e.key==="Enter")pickNewPlayer();}}/>
+              <button onClick={pickNewPlayer} disabled={!cleanName(newPlayer)} style={{...btnS(true),opacity:cleanName(newPlayer)?1:0.5}}>Add</button>
+            </div>
           </div>
         </div>
       </div>
@@ -1407,7 +1384,7 @@ export default function App(){
   const computeStatsFor=(holeCount)=>playerNames.map(name=>{
     // Par-3 rounds are excluded from aggregate stats per design — they're
     // tracked separately and shouldn't drag down a player's handicap.
-    const pr=rounds.filter(r=>r.player===name&&roundHoleCount(r)===holeCount&&!r.par3&&modeMatch(r)&&lvlMatch(r));
+    const pr=rounds.filter(r=>r.player===name&&roundHoleCount(r)===holeCount&&!r.par3&&isCompleteRound(r)&&modeMatch(r)&&lvlMatch(r));
     const unsealed=pr.filter(r=>!isRoundSealed(r,leagueMatches,me));
     const hcp=calcHandicap(unsealed);
     const best=unsealed.length?Math.min(...unsealed.map(r=>r.total)):null;
@@ -1418,14 +1395,14 @@ export default function App(){
   const playerStats=computeStatsFor(18);
   const playerStats9=computeStatsFor(9);
   const courseRecords = computeCourseRecords(rounds, leagueMatches, me);
-  const pgaThisWeek=getPGACourse();
+  const pgaThisWeek=getPGACourse();const nextPGA=pgaThisWeek?null:getNextPGA();
   const tId=pgaThisWeek?.start;const curTE=tId?tEntries.filter(e=>e.tournamentId===tId):[];
   const tJoined=[...new Set(curTE.map(e=>e.player))];const iMeJoined=tJoined.includes(me);
-  const myTRnds=curTE.filter(e=>e.player===me&&e.round>0).sort((a,b)=>a.round-b.round);const myNextRd=myTRnds.length+1;
+  const myTRnds=curTE.filter(e=>e.player===me&&e.round>0).sort((a,b)=>a.round-b.round);const myNextRd=tId?nextTourneyRound(tId,me):1;
   const tBoard=tJoined.map(p=>{const rnds=curTE.filter(e=>e.player===p&&e.round>0).sort((a,b)=>a.round-b.round);const tot=rnds.reduce((s,r)=>s+r.total,0);const par=rnds.reduce((s,r)=>s+r.par,0);const joinE=curTE.find(e=>e.player===p&&e.round===0);const hd=joinE?.hdcp||null;
-    // Adjusted total = total - hdcp once, not once per round. Previously
-    // subtracted hdcp on every round which over-applied the handicap.
-    const adjTot=hd?tot-hd:null;
+    // HDCP here is the player's own par for the course (e.g. 75), so adjusted =
+    // strokes over/under that par, for every round played.
+    const adjTot=hd?tot-hd*rnds.length:null;
     const rScores={};rnds.forEach(r=>{rScores[r.round]={total:r.total,par:r.par};});return{player:p,rnds,tot,par,played:rnds.length,hd,adjTot,rScores};}).filter(p=>p.played>0).sort((a,b)=>tShowAdj&&a.adjTot!=null&&b.adjTot!=null?(a.adjTot-b.adjTot):((a.tot-a.par)-(b.tot-b.par)));
   const tPar=pgaThisWeek?pgaThisWeek.holes.reduce((s,h)=>s+h.par,0):72;
 
@@ -1461,7 +1438,9 @@ export default function App(){
 
   // ─── GROUP ROUNDS for share card ───
   function getGroupRounds(round) {
-    return rounds.filter(r => r.course === round.course && r.date === round.date && r.id !== round.id);
+    return rounds.filter(r => r.course === round.course && r.date === round.date && r.id !== round.id && r.player !== round.player &&
+      roundHoleCount(r) === roundHoleCount(round) && (r.nineType || null) === (round.nineType || null) &&
+      !isRoundSealed(r, leagueMatches, me) && !isRoundHiddenForDisplay(r, leagueMatches, rounds, me, champFps));
   }
 
   // ─── RENDER ────────────────────────────────────────────
@@ -1470,16 +1449,16 @@ export default function App(){
       <style>{`@keyframes pulse{0%,100%{opacity:1}50%{opacity:0.3}} @keyframes hioGlow{0%{text-shadow:0 0 10px #ff6b00}50%{text-shadow:0 0 30px #ff6b00,0 0 60px #ff4400}100%{text-shadow:0 0 10px #ff6b00}} @keyframes champGlow{0%{box-shadow:0 0 20px rgba(212,184,74,0.3)}50%{box-shadow:0 0 40px rgba(212,184,74,0.6)}100%{box-shadow:0 0 20px rgba(212,184,74,0.3)}} @keyframes fadeIn{0%{opacity:0;transform:scale(0.95)}100%{opacity:1;transform:scale(1)}}`}</style>
       {/* HEADER */}
       {(()=>{const champLg=activeLeagueMatch?.leagueId?(activeLeagueMatch.leagueId==="s1"?{name:"Season 1"}:leagues.find(l=>l.id===activeLeagueMatch.leagueId)):null;const subtitle=activeLeagueMatch?.isChampionship?(champLg?.name?`${champLg.name.toUpperCase()} FINALS`:"CHAMPIONSHIP"):"LEAGUE TRACKER";return (
-      <div style={{background:activeLeagueMatch?.isChampionship?"linear-gradient(135deg,#2a1a00,#3a2a00)":C.headerBg,padding:"14px 20px",borderBottom:`2px solid ${activeLeagueMatch?.isChampionship?"#d4b84a":C.green}`,display:"flex",alignItems:"center",justifyContent:"space-between"}}><div style={{display:"flex",alignItems:"center",gap:12}}><div style={{width:34,height:34,borderRadius:"50%",background:activeLeagueMatch?.isChampionship?"rgba(212,184,74,0.3)":C.accent,border:`2px solid ${activeLeagueMatch?.isChampionship?"#d4b84a":C.greenLt}`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:15}}>{activeLeagueMatch?.isChampionship?"🏆":"⛳"}</div><div><div style={{fontWeight:700,fontSize:17,letterSpacing:2,textTransform:"uppercase",color:activeLeagueMatch?.isChampionship?"#d4b84a":C.text}}>{activeLeagueMatch?.isChampionship?"Championship":"Slide Golf"}</div><div style={{fontSize:10,color:C.muted,letterSpacing:1}}>{subtitle}</div></div></div><div style={{display:"flex",alignItems:"center",gap:8}}>{isLive&&<span style={{fontSize:10,color:C.red,fontWeight:700}}>🔴 LIVE</span>}{me&&(()=>{const unread=notifications.filter(n=>!n.read).length;return <button onClick={()=>setShowNotifications(true)} style={{background:"transparent",border:"none",cursor:"pointer",fontSize:18,position:"relative",padding:"2px 4px",lineHeight:1}}>🔔{unread>0&&<span style={{position:"absolute",top:-2,right:-4,background:C.red,color:"#fff",fontSize:9,fontWeight:700,minWidth:14,height:14,borderRadius:7,padding:"0 3px",display:"flex",alignItems:"center",justifyContent:"center"}}>{unread>9?"9+":unread}</span>}</button>;})()}<span style={{fontSize:12,color:activeLeagueMatch?.isChampionship?"#d4b84a":C.greenLt}}>{me}</span><button onClick={()=>setMe("")} style={{background:"transparent",border:`1px solid ${C.border}`,color:C.muted,borderRadius:6,padding:"4px 8px",cursor:"pointer",fontSize:10}}>Switch</button></div></div>
+      <div style={{background:activeLeagueMatch?.isChampionship?"linear-gradient(135deg,#2a1a00,#3a2a00)":C.headerBg,padding:"14px 20px",borderBottom:`2px solid ${activeLeagueMatch?.isChampionship?"#d4b84a":C.green}`,display:"flex",alignItems:"center",justifyContent:"space-between"}}><div style={{display:"flex",alignItems:"center",gap:12}}><div style={{width:34,height:34,borderRadius:"50%",background:activeLeagueMatch?.isChampionship?"rgba(212,184,74,0.3)":C.accent,border:`2px solid ${activeLeagueMatch?.isChampionship?"#d4b84a":C.greenLt}`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:15}}>{activeLeagueMatch?.isChampionship?"🏆":"⛳"}</div><div><div style={{fontWeight:700,fontSize:17,letterSpacing:2,textTransform:"uppercase",color:activeLeagueMatch?.isChampionship?"#d4b84a":C.text}}>{activeLeagueMatch?.isChampionship?"Championship":"Slide Golf"}</div><div style={{fontSize:10,color:C.muted,letterSpacing:1}}>{subtitle}</div></div></div><div style={{display:"flex",alignItems:"center",gap:8}}>{isLive&&<span style={{fontSize:10,color:C.red,fontWeight:700}}>🔴 LIVE</span>}{me&&(()=>{const unread=notifications.filter(n=>!n.read).length;return <button onClick={()=>setShowNotifications(true)} style={{background:"transparent",border:"none",cursor:"pointer",fontSize:18,position:"relative",padding:"2px 4px",lineHeight:1}}>🔔{unread>0&&<span style={{position:"absolute",top:-2,right:-4,background:C.red,color:"#fff",fontSize:9,fontWeight:700,minWidth:14,height:14,borderRadius:7,padding:"0 3px",display:"flex",alignItems:"center",justifyContent:"center"}}>{unread>9?"9+":unread}</span>}</button>;})()}<span style={{fontSize:12,color:activeLeagueMatch?.isChampionship?"#d4b84a":C.greenLt}}>{me}</span><button onClick={switchPlayer} style={{background:"transparent",border:`1px solid ${C.border}`,color:C.muted,borderRadius:6,padding:"4px 8px",cursor:"pointer",fontSize:10}}>Switch</button></div></div>
       );})()}
       {/* TABS */}
       <div style={{display:"flex",background:C.card,borderBottom:`1px solid ${C.border}`}}>{[["home","Home"],["courses","Courses"],["play","Play"],["league","League"],["leaderboard","Board"],["stats","Stats"]].map(([k,l])=>(<button key={k} onClick={()=>{setTab(k);if(k==="courses")setCreating(false);if(k!=="home")setShowTourney(false);}} style={{flex:1,padding:"11px 4px",background:tab===k?C.accent:"transparent",color:tab===k?C.white:C.muted,border:"none",cursor:"pointer",fontSize:11,fontWeight:tab===k?700:400,borderBottom:tab===k?`2px solid ${C.greenLt}`:"2px solid transparent"}}>{l}</button>))}</div>
 
       <div style={{maxWidth:600,margin:"0 auto",padding:16}}>
-        {tab==="home"&&<HomeTab me={me} rounds={rounds} allCourses={allCourses} playerNames={playerNames} pgaThisWeek={pgaThisWeek} showTourney={showTourney} setShowTourney={setShowTourney} showJoin={showJoin} setShowJoin={setShowJoin} joinInput={joinInput} setJoinInput={setJoinInput} joinLive={joinLive} setTab={setTab} setCreating={setCreating} handleGenerate={handleGenerate} iMeJoined={iMeJoined} tJoined={tJoined} curTE={curTE} tEntries={tEntries} tPar={tPar} myTRnds={myTRnds} myNextRd={myNextRd} tBoard={tBoard} tShowAdj={tShowAdj} setTShowAdj={setTShowAdj} myTHdcp={myTHdcp} setMyTHdcp={setMyTHdcp} joinTourney={joinTourney} updateMyTourneyHdcp={updateMyTourneyHdcp} playTourneyRound={playTourneyRound} playCasualPGA={playCasualPGA} leagueMatches={leagueMatches} revealMatchResults={revealMatchResults} openRoundDetail={openRoundDetail}/>}
-        {tab==="league"&&<LeagueTab me={me} leagueView={leagueView} setLeagueView={setLeagueView} leagueRdFilter={leagueRdFilter} setLeagueRdFilter={setLeagueRdFilter} leagues={leagues} leagueMatches={leagueMatches} rounds={rounds} allCourses={allCourses} createLeague={createLeague} updateLeagueConfig={updateLeagueConfig} joinLeagueByCode={joinLeagueByCode} startLeagueSeason={startLeagueSeason} playLeagueMatch={playLeagueMatch} selectedLeague={selectedLeague} setSelectedLeague={setSelectedLeague} openPlayerProfile={openPlayerProfile} renameLeague={renameLeague} swapWeekCourse={swapWeekCourse} setMatchCourse={setMatchCourse} resetMatch={resetMatch} forfeitMatch={forfeitMatch} setLeagueHandicap={setLeagueHandicap} extendMatchDeadline={extendMatchDeadline} replacePlayer={replacePlayer} addPlayerMidSeason={addPlayerMidSeason} removePlayerMidSeason={removePlayerMidSeason}/>}
+        {tab==="home"&&<HomeTab me={me} rounds={rounds} allCourses={allCourses} playerNames={playerNames} pgaThisWeek={pgaThisWeek} nextPGA={nextPGA} showTourney={showTourney} setShowTourney={setShowTourney} showJoin={showJoin} setShowJoin={setShowJoin} joinInput={joinInput} setJoinInput={setJoinInput} joinLive={joinLive} setTab={setTab} setCreating={setCreating} handleGenerate={handleGenerate} iMeJoined={iMeJoined} tJoined={tJoined} curTE={curTE} tEntries={tEntries} tPar={tPar} myTRnds={myTRnds} myNextRd={myNextRd} tBoard={tBoard} tShowAdj={tShowAdj} setTShowAdj={setTShowAdj} myTHdcp={myTHdcp} setMyTHdcp={setMyTHdcp} joinTourney={joinTourney} updateMyTourneyHdcp={updateMyTourneyHdcp} playTourneyRound={playTourneyRound} playCasualPGA={playCasualPGA} leagueMatches={leagueMatches} revealMatchResults={revealMatchResults} openRoundDetail={openRoundDetail}/>}
+        {tab==="league"&&<LeagueTab me={me} leagueView={leagueView} setLeagueView={setLeagueView} leagueRdFilter={leagueRdFilter} setLeagueRdFilter={setLeagueRdFilter} leagues={leagues} leagueMatches={leagueMatches} rounds={rounds} allCourses={allCourses} createLeague={createLeague} updateLeagueConfig={updateLeagueConfig} joinLeagueByCode={joinLeagueByCode} startLeagueSeason={startLeagueSeason} playLeagueMatch={playLeagueMatch} selectedLeague={selectedLeague} setSelectedLeague={setSelectedLeague} openPlayerProfile={openPlayerProfile} renameLeague={renameLeague} swapWeekCourse={swapWeekCourse} setMatchCourse={setMatchCourse} resetMatch={resetMatch} forfeitMatch={forfeitMatch} setLeagueHandicap={setLeagueHandicap} extendMatchDeadline={extendMatchDeadline} replacePlayer={replacePlayer} addPlayerMidSeason={addPlayerMidSeason} removePlayerMidSeason={removePlayerMidSeason} playerNames={playerNames} settleTie={settleTie} leaveLeague={leaveLeague}/>}
         {tab==="courses"&&<CoursesTab allCourses={allCourses} creating={creating} setCreating={setCreating} startRound={startRound} deleteCourseFromDB={deleteCourseFromDB} handleGenerate={handleGenerate} addFamousCourse={addFamousCourse} ccName={ccName} setCcName={setCcName} ccLevel={ccLevel} setCcLevel={setCcLevel} ccTournament={ccTournament} setCcTournament={setCcTournament} ccHoles={ccHoles} setCcHolePar={setCcHolePar} setCcHoleRange={setCcHoleRange} ccNine={ccNine} setCcNine={setCcNine} saveCreatedCourse={saveCreatedCourse} resetCreator={resetCreator} courseRecords={courseRecords} rounds={rounds} leagueMatches={leagueMatches} me={me} openRoundDetail={openRoundDetail}/>}
-        {tab==="play"&&<><LeagueMatchBadge/><PlayTab me={me} selCourse={selCourse} setSelCourse={setSelCourse} allCourses={allCourses} playMode={playMode} setPlayMode={setPlayMode} pgaThisWeek={pgaThisWeek} roundPlayers={roundPlayers} setRoundPlayers={setRoundPlayers} playerNames={playerNames} addToRound={addToRound} beginPlay={beginPlay} activeTourney={activeTourney} setActiveTourney={setActiveTourney} setShowTourney={setShowTourney} setTab={setTab} hideScores={hideScores} setHideScores={setHideScores} useHdcp={useHdcp} setUseHdcp={setUseHdcp} hdcps={hdcps} setHdcps={setHdcps} allScores={allScores} setAllScores={setAllScores} allShotLogs={allShotLogs} setAllShotLogs={setAllShotLogs} quickPutts={quickPutts} setQuickPutts={setQuickPutts} curHole={curHole} curPlayerIdx={curPlayerIdx} setCurPlayerIdx={setCurPlayerIdx} holeState={holeState} showScorecard={showScorecard} setShowScorecard={setShowScorecard} nine={nine} setNine={setNine} setQuickScore={setQuickScore} isLive={isLive} liveData={liveData} liveScoreMode={liveScoreMode} setLiveScoreMode={setLiveScoreMode} isSpectator={isSpectator} isKeeperHost={isKeeperHost} goLive={goLive} leaveLive={leaveLive} recordShot={recordShot} undoShot={undoShot} finishHole={finishHole} goToPrevHole={goToPrevHole} saveRound={saveRound} getRunningScore={getRunningScore} LiveBadge={LiveBadge} ScorecardView={ScorecardView} shareRef={shareRef} generateShareCard={generateShareCard} ScoreCell={ScoreCell} holeCount={holeCount} setHoleCount={setHoleCount} nineType={nineType} setNineType={setNineType} activeLeagueMatch={activeLeagueMatch}/></>}
+        {tab==="play"&&<>{LeagueMatchBadge()}<PlayTab me={me} selCourse={selCourse} setSelCourse={setSelCourse} pickCourse={pickCourse} quitRound={quitRound} hasProgress={hasProgress} roundKey={roundKey} saving={saving} scorers={scorers} firstHole={firstHole} lastHole={lastHole} missingHoles={missingHoles} anyScore={anyScore} editHole={editHole} dropPlayer={dropPlayer} allCourses={allCourses} playMode={playMode} setPlayMode={setPlayMode} pgaThisWeek={pgaThisWeek} roundPlayers={roundPlayers} setRoundPlayers={setRoundPlayers} playerNames={playerNames} addToRound={addToRound} startPlay={startPlay} activeTourney={activeTourney} setActiveTourney={setActiveTourney} setShowTourney={setShowTourney} setTab={setTab} hideScores={hideScores} setHideScores={setHideScores} useHdcp={useHdcp} setUseHdcp={setUseHdcp} hdcps={hdcps} setHdcps={setHdcps} allScores={allScores} setAllScores={setAllScores} allShotLogs={allShotLogs} setAllShotLogs={setAllShotLogs} quickPutts={quickPutts} setQuickPutts={setQuickPutts} curHole={curHole} curPlayerIdx={curPlayerIdx} setCurPlayerIdx={setCurPlayerIdx} holeState={holeState} showScorecard={showScorecard} setShowScorecard={setShowScorecard} nine={nine} setNine={setNine} setQuickScore={setQuickScore} isLive={isLive} liveData={liveData} liveScoreMode={liveScoreMode} setLiveScoreMode={setLiveScoreMode} isSpectator={isSpectator} isKeeperHost={isKeeperHost} goLive={goLive} leaveLive={leaveLive} recordShot={recordShot} undoShot={undoShot} finishHole={finishHole} goToPrevHole={goToPrevHole} saveRound={saveRound} getRunningScore={getRunningScore} LiveBadge={LiveBadge} ScorecardView={ScorecardView} shareRef={shareRef} generateShareCard={generateShareCard} ScoreCell={ScoreCell} holeCount={holeCount} setHoleCount={setHoleCount} nineType={nineType} setNineType={setNineType} activeLeagueMatch={activeLeagueMatch}/></>}
         {tab==="leaderboard"&&<LeaderboardTab me={me} playerStats={lbHoleFilter===9?playerStats9:playerStats} rounds={rounds} deleteRoundFromDB={deleteRoundFromDB} leagueMatches={leagueMatches} openRoundDetail={openRoundDetail} openPlayerProfile={openPlayerProfile} allCourses={allCourses} lbHoleFilter={lbHoleFilter} setLbHoleFilter={setLbHoleFilter} statsMode={statsMode} setStatsMode={setStatsMode} lvlFilter={lvlFilter} setLvlFilter={setLvlFilter}/>}
         {tab==="stats"&&<StatsTab playerStats={lbHoleFilter===9?playerStats9:playerStats} rounds={rounds} leagueMatches={leagueMatches} me={me} openPlayerProfile={openPlayerProfile} allCourses={allCourses} lbHoleFilter={lbHoleFilter} setLbHoleFilter={setLbHoleFilter} statsMode={statsMode} setStatsMode={setStatsMode} lvlFilter={lvlFilter} setLvlFilter={setLvlFilter}/>}
       </div>
@@ -1519,13 +1498,13 @@ export default function App(){
       )}
 
       {draftPrompt && (
-        <div onClick={(e)=>{if(e.target===e.currentTarget)discardDraft();}} style={{position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,0.85)",zIndex:9999,display:"flex",alignItems:"center",justifyContent:"center",padding:16}}>
+        <div style={{position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,0.85)",zIndex:9999,display:"flex",alignItems:"center",justifyContent:"center",padding:16}}>
           <div onClick={(e)=>e.stopPropagation()} style={{background:C.bg,borderRadius:14,border:`1px solid ${C.gold}`,maxWidth:420,width:"100%",padding:20,textAlign:"center"}}>
             <div style={{fontSize:36,marginBottom:8}}>⏸️</div>
-            <div style={{fontWeight:700,fontSize:18,marginBottom:6}}>Resume your round?</div>
+            <div style={{fontWeight:700,fontSize:18,marginBottom:6}}>Pick up where you left off?</div>
             <div style={{fontSize:12,color:C.muted,marginBottom:16}}>
               You have an unfinished round at <strong style={{color:C.text}}>{draftPrompt.selCourse?.name}</strong>
-              {draftPrompt.curHole != null && <> on hole {draftPrompt.curHole + 1}</>}
+              {draftPrompt.playMode === "holes" && <> on hole {draftPrompt.curHole + 1}</>}
               <br/>
               <span style={{fontSize:10}}>Saved {Math.round((Date.now()-draftPrompt.savedAt)/60000)} min ago</span>
             </div>
@@ -1577,7 +1556,8 @@ export default function App(){
         const groupRounds = shareMode === "group" ? getGroupRounds(detailRound) : [];
         const allRoundsToShow = [detailRound, ...groupRounds];
         const totalPar = holes ? holes.reduce((s,h)=>s+h.par,0) : detailRound.par;
-        return <div ref={shareRef} style={{position:"fixed",left:-9999,top:0,width:800,background:"#f5f0e0",fontFamily:"Georgia,serif",padding:0}}>
+        const is9 = roundHoleCount(detailRound) === 9, off = is9 && detailRound.nineType === "back" ? 9 : 0;
+        return <div ref={shareRef} style={{position:"fixed",left:-9999,top:0,width:800,background:"#f5f0e0",color:"#222",fontFamily:"Georgia,serif",padding:0}}>
           {/* Tan header */}
           <div style={{background:"linear-gradient(135deg,#c4a960,#d4b84a)",padding:"16px 24px",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
             <div>
@@ -1589,13 +1569,13 @@ export default function App(){
             </div>
           </div>
           {/* Scorecard tables */}
-          {[0,9].map(start => (
+          {(is9?[0]:[0,9]).map(start => (
             <table key={start} style={{width:"100%",borderCollapse:"collapse",fontSize:13}}>
               <thead>
                 <tr style={{background:"#2d6a2d",color:"#fff"}}>
                   <th style={{padding:"6px 8px",textAlign:"left",width:80}}>HOLE</th>
-                  {(holes||[]).slice(start,start+9).map((h,i)=><th key={i} style={{padding:"6px 4px",textAlign:"center",width:60}}>{start+i+1}</th>)}
-                  <th style={{padding:"6px 4px",textAlign:"center",width:60,fontWeight:900}}>{start===0?"OUT":"IN"}</th>
+                  {(holes||[]).slice(start,start+9).map((h,i)=><th key={i} style={{padding:"6px 4px",textAlign:"center",width:60}}>{start+off+i+1}</th>)}
+                  <th style={{padding:"6px 4px",textAlign:"center",width:60,fontWeight:900}}>{start+off===0?"OUT":"IN"}</th>
                   {start===9&&<th style={{padding:"6px 4px",textAlign:"center",width:60,fontWeight:900}}>TOT</th>}
                 </tr>
               </thead>
@@ -1660,7 +1640,7 @@ export default function App(){
             {/* Stats row */}
             <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:4,padding:"12px 16px",borderBottom:`1px solid ${C.border}`}}>
               {[
-                [ps?.handicap!=null?ps.handicap:"-","HDCP",C.greenLt],
+                [ps?.handicap!=null?fmtHcp(ps.handicap):"-","HDCP",ps?.handicap<0?C.red:C.greenLt],
                 [ps?.rounds||0,"Rounds",C.text],
                 [ps?.best??"-","Best",C.text],
                 [ps?.avg??"-","Avg",C.text],
@@ -1736,7 +1716,12 @@ export default function App(){
                 </div>)}
               </div>
             </div>}
-            {/* Recent rounds */}
+            {/* Head-to-head (league results you're allowed to see) */}
+            {(()=>{const h2h=headToHead(profilePlayer,leagueMatches.filter(m=>!((m.player1===me||m.player2===me)&&!(m.resultsSeenBy||[]).includes(me))));if(!h2h.length)return null;return(
+              <div style={{padding:"0 16px 12px"}}>
+                <div style={{fontWeight:700,fontSize:13,marginBottom:8}}>⚔️ Head-to-Head <span style={{fontSize:9,fontWeight:400,color:C.muted}}>(league, all seasons)</span></div>
+                {h2h.map(o=><div key={o.opp} style={{display:"flex",justifyContent:"space-between",padding:"5px 0",borderBottom:`1px solid ${C.border}`,fontSize:12}}><span>{o.opp}</span><span style={{fontWeight:700,color:o.w>o.l?C.greenLt:o.w<o.l?C.red:C.muted}}>{o.w}-{o.l}{o.t?`-${o.t}`:""}</span></div>)}
+              </div>);})()}
             {profilePlayer === me && (() => {
               // Only allow merging UNCLAIMED player docs (no uid) — prevents
               // a signed-in user from absorbing someone else's claimed
@@ -1744,9 +1729,9 @@ export default function App(){
               const mergeable = players.filter(p => p.name !== me && !p.uid);
               if (!mergeable.length) return null;
               return (
-                <div style={{padding:"0 16px 16px"}}>
-                  <div style={{fontWeight:700,fontSize:13,marginBottom:8}}>🔀 Merge a duplicate profile</div>
-                  <div style={{fontSize:10,color:C.muted,marginBottom:8}}>If you (or someone) created a duplicate profile before auth, fold its rounds/matches/notifications into your main account. Only unclaimed profiles can be merged.</div>
+                <details style={{padding:"0 16px 16px"}}>
+                  <summary style={{fontSize:11,color:C.muted,marginBottom:8,cursor:"pointer"}}>🔀 I have two profiles — merge one into this one</summary>
+                  <div style={{fontSize:10,color:C.muted,marginBottom:8}}>Pick your other profile. Everything under it moves to {me} and it's deleted for good.</div>
                   <div style={{display:"flex",flexDirection:"column",gap:4}}>
                     {mergeable.map(p => {
                       const theirRoundCount = rounds.filter(r => r.player === p.name).length;
@@ -1758,7 +1743,7 @@ export default function App(){
                       );
                     })}
                   </div>
-                </div>
+                </details>
               );
             })()}
             {ach.recentRounds.length>0 && <div style={{padding:"0 16px 16px"}}>

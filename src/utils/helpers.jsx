@@ -12,6 +12,24 @@ export function calcHandicap(rnds){
   const n = Math.max(1, Math.floor(diffs.length*0.4));
   return Math.round((diffs.slice(0,n).reduce((s,d)=>s+d,0)/n)*10)/10;
 }
+export const fmtHcp=h=>h==null?"—":h>0?`+${h}`:String(h);
+// A player's handicap for a league match, or null. Manual = set by the league
+// creator; auto = from their own rounds of the same length, leaving out par-3
+// courses, unfinished cards and the match being scored.
+export function leagueHandicap(lg, player, rounds, matchId){
+  if(!player) return null;
+  const v = lg?.handicapSource === "auto"
+    ? calcHandicap((rounds||[]).filter(r => r.player===player && roundHoleCount(r)===(lg.holeCount===9?9:18) && !r.par3 && isCompleteRound(r) && !(matchId && r.sealedMatchId===matchId)))
+    : lg?.handicaps?.[player];
+  if(v==null) return null;
+  const cap = lg.handicapCap==null ? Infinity : Math.abs(lg.handicapCap);
+  return Math.max(-cap, Math.min(cap, v));
+}
+// Local calendar date. toISOString() is UTC, which dated evening rounds tomorrow.
+export function todayStr(){const d=new Date();return`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;}
+// Names are used inside Firestore field paths and doc ids, so drop the
+// characters those reserve.
+export const cleanName=n=>(n||"").replace(/[.~*/[\]`]/g,"").replace(/\s+/g," ").trim();
 export function countHIO(scores){return(scores||[]).filter(v=>v===1).length;}
 // League convention: under-par = red, over-par = green (intentional flip
 // from standard golf colors — easier for the group to scan their cards).
@@ -41,6 +59,8 @@ export function relTime(ts){
 export function genLiveCode(){const ch="ABCDEFGHJKLMNPQRSTUVWXYZ23456789";let c="";for(let i=0;i<4;i++)c+=ch[Math.floor(Math.random()*ch.length)];return c;}
 export function calcNeed(hs,hole){
   if(!hs||hs.onGreen||hs.done)return null;
+  // In range but not on the green yet = the must-hit number is still missing.
+  if(hs.total>=hole.range[0]&&hs.total<=hole.range[1])return null;
   const isOver=hs.total>hole.range[1];
   if(isOver){const lo=hs.total-hole.range[1];const hi=hs.total-hole.range[0];return{lo,hi,dir:"sub"};}
   else{const lo=hole.range[0]-hs.total;const hi=hole.range[1]-hs.total;return{lo,hi,dir:"add"};}
@@ -48,38 +68,29 @@ export function calcNeed(hs,hole){
 // Treats holeCount/holesPlayed interchangeably so legacy rounds saved before
 // the 9-hole feature still match.
 export const roundHoleCount = r => r.holeCount || r.holesPlayed || 18;
+// Every hole has a score. Older saves allowed gaps; those can't count towards
+// records, bests or handicaps.
+export const isCompleteRound = r => !r.scores || r.scores.filter(v => v != null).length >= roundHoleCount(r);
+// Sealed = the score can't be shown to `me` yet: the match is still open, or
+// it's my own match and I haven't tapped reveal.
 export function isRoundSealed(round, leagueMatches, me) {
   if (!round.sealedMatchId) return false;
   const match = (leagueMatches||[]).find(m => m.id === round.sealedMatchId);
   if (!match) return false;
   if (match.status !== "complete") return true;
+  if (match.player1 !== me && match.player2 !== me) return false;
   return !(match.resultsSeenBy || []).includes(me);
 }
 
-// Returns a Set<"player|course"> of (player, course) fingerprints for all
-// known championship matches. Used to retroactively identify championship
-// rounds that were saved before matchType was tracked or before the live
-// round join-flow propagated activeLeagueMatch (PR #2). New rounds get
-// matchType set at save time and don't need this fallback.
-export function championshipFingerprints(leagueMatches) {
-  const out = new Set();
-  // Hardcoded S1 final at Nebraska (S1 isn't in the leagueMatches collection).
-  out.add("Jeff Gurrister|Nebraska");
-  out.add("Jimmie Perkins|Nebraska");
-  // Season 2+ finals from leagueMatches. roundType "F" + a course is enough.
-  (leagueMatches||[]).forEach(m => {
-    if (m.roundType !== "F" || !m.course) return;
-    if (m.player1) out.add(`${m.player1}|${m.course}`);
-    if (m.player2) out.add(`${m.player2}|${m.course}`);
-  });
-  return out;
-}
+// "player|course" fingerprints for the Season 1 final. Its rounds were saved
+// before matchType existed, so they're recognised by finalist + course + hidden
+// and only up to the cutoff — later hidden rounds there are just rounds.
+const S1_FINAL_CUTOFF = Date.UTC(2026, 4, 1);
+const S1_FINAL_FPS = new Set(["Jeff Gurrister|Nebraska", "Jimmie Perkins|Nebraska"]);
+export function championshipFingerprints() { return S1_FINAL_FPS; }
 export function effectiveMatchType(round, fingerprints) {
   if (round?.matchType) return round.matchType;
-  if (round?.hidden && round?.course && round?.player) {
-    const fp = fingerprints || championshipFingerprints();
-    if (fp.has(`${round.player}|${round.course}`)) return "championship";
-  }
+  if (round?.hidden && (round.createdAt || 0) < S1_FINAL_CUTOFF && S1_FINAL_FPS.has(`${round.player}|${round.course}`)) return "championship";
   return null;
 }
 export function isLeagueRound(round, fingerprints) {
@@ -89,26 +100,14 @@ export function isLeagueRound(round, fingerprints) {
 
 // Whether a round's score should still be hidden in list views. Manually-hidden
 // rounds stay hidden forever; auto-hidden league rounds reveal once the match
-// is no longer pending. Dynamic matches use sealedMatchId; the S1 final has no
-// sealedMatchId so we check that both finalists have submitted via the
-// fingerprint set.
+// is no longer pending (tracked by sealedMatchId). The S1 final is over, so its
+// rounds show.
 export function isRoundHiddenForDisplay(round, leagueMatches, rounds, me, fingerprints) {
   if (!round?.hidden) return false;
   const fp = fingerprints || championshipFingerprints(leagueMatches);
   const auto = round.autoHidden || isLeagueRound(round, fp);
   if (!auto) return true;
   if (round.sealedMatchId) return isRoundSealed(round, leagueMatches, me);
-  if (effectiveMatchType(round, fp) === "championship") {
-    // Find the matching championship and require both finalists have a
-    // championship-tagged round at that course.
-    const fps = [...fp].filter(s => s.endsWith(`|${round.course}`));
-    const finalists = fps.map(s => s.split("|")[0]);
-    if (finalists.length < 2) return true;
-    const hasBoth = finalists.every(name =>
-      (rounds || []).some(r => r.player === name && effectiveMatchType(r, fp) === "championship")
-    );
-    return !hasBoth;
-  }
   return false;
 }
 
@@ -116,7 +115,7 @@ export function isRoundHiddenForDisplay(round, leagueMatches, rounds, me, finger
 export function computeCourseRecords(rounds, leagueMatches, me) {
   const records = {};
   rounds
-    .filter(r => roundHoleCount(r) === 18 && !isRoundSealed(r, leagueMatches, me))
+    .filter(r => roundHoleCount(r) === 18 && isCompleteRound(r) && !isRoundSealed(r, leagueMatches, me))
     .forEach(r => {
       const key = r.course;
       if (!records[key] || r.total < records[key].total ||
@@ -131,7 +130,7 @@ export function computeCourseRecords(rounds, leagueMatches, me) {
 // Aggregate stats for a course across all unsealed rounds at that course.
 export function computeCourseStats(courseName, rounds, leagueMatches, me) {
   const pr = (rounds || []).filter(r =>
-    r.course === courseName && roundHoleCount(r) === 18 && !isRoundSealed(r, leagueMatches, me) && r.scores
+    r.course === courseName && roundHoleCount(r) === 18 && isCompleteRound(r) && !isRoundSealed(r, leagueMatches, me) && r.scores
   );
   if (!pr.length) return null;
   const totals = pr.map(r => r.total).filter(v => v != null);
@@ -169,7 +168,7 @@ export function computeCourseStats(courseName, rounds, leagueMatches, me) {
 // ─── ACHIEVEMENTS ───────────────────────────────────────
 export function computeAchievements(playerName, rounds, leagueMatches, allCourses, me) {
   // Par-3 rounds tracked separately — exclude from aggregate achievements.
-  const myRounds18 = rounds.filter(r => r.player === playerName && roundHoleCount(r) === 18 && !r.par3 && !isRoundSealed(r, leagueMatches, me));
+  const myRounds18 = rounds.filter(r => r.player === playerName && roundHoleCount(r) === 18 && !r.par3 && isCompleteRound(r) && !isRoundSealed(r, leagueMatches, me));
   const myRoundsAll = rounds.filter(r => r.player === playerName && !r.par3 && !isRoundSealed(r, leagueMatches, me));
   const result = {};
 

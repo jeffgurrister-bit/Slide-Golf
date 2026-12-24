@@ -26,7 +26,7 @@ function formatNotification(n) {
       return {
         emoji: "🏁",
         title: `Season complete`,
-        subtitle: `${p.leagueName || "League"} has ended`
+        subtitle: `${p.leagueName || "League"}${p.champion ? ` — ${p.champion} is the champion!` : " has ended"}`
       };
     case "course_record":
       return {
